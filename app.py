@@ -6477,7 +6477,8 @@ if __name__ == "__main__":
         try:
             from waitress import serve
             print(f"UPVAC en service sur le réseau, port {port} (Ctrl+C pour arrêter)")
-            serve(app, host="0.0.0.0", port=port, threads=8)
+            # IPv4 pour le réseau + IPv6 local (::1) pour que http://localhost marche aussi sur ce poste
+            serve(app, listen=f"0.0.0.0:{port} [::1]:{port}", threads=8)
         except ImportError:
             app.run(host="0.0.0.0", port=port)
         sys.exit(0)
