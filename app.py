@@ -5379,12 +5379,6 @@ input.recherche{width:100%;max-width:400px;margin:4px 0 12px;padding-left:12px}
 .feuille .bdv-note{margin:2px 0}
 .feuille .bdv-mode{margin:2px 0}.feuille .bdv-case{width:18px;height:18px}
 .feuille .bdv-signature{margin-top:22px}.feuille .bdv-signature.droite{margin-top:4px;min-height:40px}
-.feuille .bon:not(.bdv) .bon-logo{height:60px}
-.feuille .bon:not(.bdv) .bon-entete{padding-bottom:8px}
-.feuille .bon:not(.bdv) .bon-infos{margin:10px 0}
-.feuille .bon:not(.bdv) .bon-infos>div{padding:6px 12px}
-.feuille .bon:not(.bdv) .bon-table td,.feuille .bon:not(.bdv) .bon-table th{padding:4px 10px}
-.feuille .bon:not(.bdv) .bon-pied{margin-top:10px}
 .btn-retour{display:inline-flex;align-items:center;gap:6px;margin:0 0 12px;padding:6px 13px 6px 10px;border:1px solid var(--bord);border-radius:9px;background:var(--surface);color:var(--texte-2);font-size:13.5px;font-weight:600;text-decoration:none}
 .btn-retour:hover{border-color:var(--vert);color:var(--vert)}
 .btn-retour .ic{width:16px;height:16px}
@@ -6982,8 +6976,7 @@ FACTURE = """{% extends 'base.html' %}{% block content %}
 <div class="no-print actions-bon"><button onclick="window.print()">{{ ic('imprimante') }} Imprimer</button>
 <a href="{{ url_for('commande_detail', cmd_id=f.commande_id) }}">{{ ic('gauche') }} Commande {{ f.commande_numero }}</a>
 <a href="{{ url_for('factures') }}">Toutes les factures</a></div>
-{% from 'deux_exemplaires.html' import deux_exemplaires %}
-{% set exemplaire %}<div class="bon">
+<div class="bon">
 <img class="filigrane" src="{{ url_for('static', filename='fond.png') }}" alt="">
 {% if f.statut == 'annulée' %}<div class="tampon-annule">ANNULÉE</div>{% endif %}
 <div class="bon-entete">
@@ -7004,8 +6997,7 @@ FACTURE = """{% extends 'base.html' %}{% block content %}
 <tfoot><tr><td>TOTAL À PAYER</td><td class="num">{{ lignes|sum(attribute='quantite') }}</td><td></td><td class="num">{{ f.total|nombre }} {{ devise }}</td></tr></tfoot>
 </table>
 <div class="bon-pied">{{ societe.nom }} · Facture {{ f.numero }} · Édité le {{ imprime_le }} par {{ session.user.username }}</div>
-</div>{% endset %}
-{{ deux_exemplaires(exemplaire) }}
+</div>
 {% endblock %}"""
 
 LIVRAISON = """{% extends 'base.html' %}{% block content %}
