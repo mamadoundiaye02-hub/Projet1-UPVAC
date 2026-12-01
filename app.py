@@ -4366,7 +4366,7 @@ def vente_facture(vente_id):
     if not d["v"]["definitive"]:
         return vente_non_validee(vente_id)
     return render_template(
-        "facture_vente.html", lettres=nombre_en_lettres(d["total"]), vides=max(0, 10 - len(d["regroupees"])),
+        "facture_vente.html", lettres=nombre_en_lettres(d["total"]), vides=max(0, 6 - len(d["regroupees"])),
         date_vente=datetime.fromisoformat(d["v"]["date"]).strftime("%d/%m/%Y"), devise=DEVISE,
         imprime_le=datetime.now().strftime("%d/%m/%Y à %H:%M"), MODES_VENTE=MODES_VENTE,
         societe={"nom": ENTREPRISE_NOM, "adresse": ENTREPRISE_ADRESSE, "tel": ENTREPRISE_TEL}, **d)
@@ -4857,7 +4857,7 @@ def bordereau_detail(bid):
         return redirect(url_for("bordereaux"))
     lignes = query("SELECT * FROM lignes_bordereau WHERE bordereau_id=? ORDER BY id", (bid,))
     modes = {l["mode"] or "espèces" for l in lignes}
-    return render_template("bordereau.html", b=b, lignes=lignes, modes=modes, vides=max(0, 9 - len(lignes)),
+    return render_template("bordereau.html", b=b, lignes=lignes, modes=modes, vides=max(0, 6 - len(lignes)),
                            autres=sorted(modes - {"espèces", "chèque"}), lettres=nombre_en_lettres(b["total"]))
 
 
@@ -5349,16 +5349,42 @@ input.recherche{width:100%;max-width:400px;margin:4px 0 12px;padding-left:12px}
 .bon-sign{display:grid;grid-template-columns:1fr 1fr;gap:48px;margin-top:40px}
 .bon-sign>div{border-top:1px solid #333;padding-top:6px;text-align:center;font-size:13px;height:90px}
 .feuille-cadre{overflow-x:auto;padding:4px 0 18px}
-.feuille{box-sizing:content-box;width:281mm;height:192mm;margin:0 auto;padding:8mm;background:#fff;box-shadow:0 2px 18px rgba(0,0,0,.13);display:grid;grid-template-columns:1fr 1fr;gap:14mm;position:relative}
-.feuille::after{content:"";position:absolute;top:8mm;bottom:8mm;left:50%;border-left:1.5px dashed #999}
-.exemplaire{min-width:0}
+/* Zone imprimable 194 x 279 mm (A4, marges de 8 mm). Coupe à 140,5 mm + 8 mm de marge = 148,5 mm : le milieu exact
+   de la feuille, avec 7 mm de blanc de chaque côté. */
+.feuille{box-sizing:content-box;width:194mm;height:279mm;margin:0 auto;padding:8mm;background:#fff;box-shadow:0 2px 18px rgba(0,0,0,.13);display:grid;grid-template:133.5mm 131.5mm/100%;gap:14mm;position:relative}
+.feuille::after{content:"";position:absolute;left:0;right:0;top:148.5mm;border-top:1px dashed #888}
+.exemplaire{min-width:0;min-height:0}
 .feuille .exemplaire>.fact,.feuille .exemplaire>.bon{max-width:none;margin:0;padding:0;border-radius:0;box-shadow:none}
 .feuille.longue{display:block;width:182mm;height:auto}
 .feuille.longue::after{display:none}
 .feuille.longue .exemplaire+.exemplaire{margin-top:14mm;padding-top:14mm;border-top:1.5px dashed #999}
-.feuille .fact-sign{margin:12px 6px 44px}
-.feuille .bdv-signature{margin-top:40px}.feuille .bdv-signature.droite{margin-top:10px;min-height:48px}
-.feuille .bdv .bdv-total td{height:58px}
+/* Mise en page resserrée pour une demi-feuille */
+.feuille .fact-tete{flex-wrap:nowrap}
+.feuille .fact-marque img{height:62px}
+.feuille .fact-cadre{max-width:470px;padding:5px 12px;line-height:1.6}
+.feuille .fact-table{margin-top:10px}
+.feuille .fact-table th{padding:3px 8px}.feuille .fact-table td{padding:1px 8px;height:23px}
+.feuille .fact-lettres{margin:8px 0 0;line-height:1.5}
+.feuille .fact-sign{flex-direction:row;justify-content:space-between;margin:10px 6px 46px}
+.feuille .fact-pied{padding-top:4px}
+.feuille .bdv{line-height:1.35}
+.feuille .bdv-org{line-height:1.2}.feuille .bdv-org img{width:74px}
+.feuille .bdv-champ{min-height:20px}.feuille .bdv-champ i{min-height:16px}
+.feuille .bdv-centre{margin-top:2px}.feuille .bdv-titre{margin:0 0 2px}
+.feuille .bdv .bdv-table{margin:6px 0 4px}
+.feuille .bdv .bdv-table th{padding:2px 6px}
+.feuille .bdv .bdv-table td{padding:2px 8px;height:22px}
+.feuille .bdv .bdv-table th:nth-child(1){width:64%}.feuille .bdv .bdv-table th:nth-child(2){width:15%}
+.feuille .bdv .bdv-total td{height:38px;padding-top:4px}
+.feuille .bdv-note{margin:2px 0}
+.feuille .bdv-mode{margin:2px 0}.feuille .bdv-case{width:18px;height:18px}
+.feuille .bdv-signature{margin-top:22px}.feuille .bdv-signature.droite{margin-top:4px;min-height:40px}
+.feuille .bon:not(.bdv) .bon-logo{height:60px}
+.feuille .bon:not(.bdv) .bon-entete{padding-bottom:8px}
+.feuille .bon:not(.bdv) .bon-infos{margin:10px 0}
+.feuille .bon:not(.bdv) .bon-infos>div{padding:6px 12px}
+.feuille .bon:not(.bdv) .bon-table td,.feuille .bon:not(.bdv) .bon-table th{padding:4px 10px}
+.feuille .bon:not(.bdv) .bon-pied{margin-top:10px}
 .btn-retour{display:inline-flex;align-items:center;gap:6px;margin:0 0 12px;padding:6px 13px 6px 10px;border:1px solid var(--bord);border-radius:9px;background:var(--surface);color:var(--texte-2);font-size:13.5px;font-weight:600;text-decoration:none}
 .btn-retour:hover{border-color:var(--vert);color:var(--vert)}
 .btn-retour .ic{width:16px;height:16px}
@@ -5508,7 +5534,7 @@ table,.table-wrap{box-shadow:none!important}
 .fact{box-shadow:none;border-radius:0;padding:0;max-width:none}
 th,.bon-table tfoot td,.bon-entete,.fact-table th,.fact-badge{-webkit-print-color-adjust:exact;print-color-adjust:exact}
 .bon-table tr{break-inside:avoid}}
-@media print{.feuille-cadre{overflow:visible;padding:0}.feuille{padding:0;margin:0;box-shadow:none}.feuille::after{top:0;bottom:0}
+@media print{.feuille-cadre{overflow:visible;padding:0}.feuille{padding:0;margin:0;box-shadow:none}.feuille::after{top:140.5mm}
 .feuille.longue{width:auto}
 .feuille.longue .exemplaire+.exemplaire{break-before:page;margin-top:0;padding-top:0;border-top:0}
 .feuille tr{break-inside:avoid}}
@@ -7010,13 +7036,13 @@ LIVRAISON = """{% extends 'base.html' %}{% block content %}
 {% endblock %}"""
 
 DEUX_EXEMPLAIRES = """{% macro deux_exemplaires(doc) %}
-<style id="page-paysage">@page{size:A4 landscape;margin:8mm}</style>
+<style id="page-deux">@page{size:A4 portrait;margin:8mm}</style>
 <p class="no-print compte avis-long" style="display:none">Ce document a trop de lignes pour tenir en deux exemplaires lisibles sur une seule feuille : chaque exemplaire sera imprimé séparément.</p>
 <div class="feuille-cadre"><div class="feuille" id="feuille"><div class="exemplaire">{{ doc }}</div><div class="exemplaire" aria-hidden="true">{{ doc }}</div></div></div>
 <script>
 (function(){
-  /* Texte le plus grand possible : on essaie des mises en page de plus en plus larges, puis on les réduit
-     à la largeur d'une demi-feuille, jusqu'à ce que le document tienne en hauteur. */
+  /* Un exemplaire en haut, l'autre en bas. Texte le plus grand possible : on essaie des mises en page de plus
+     en plus larges, réduites à la largeur de la feuille, jusqu'à ce que le document tienne dans une moitié. */
   var f=document.getElementById('feuille'), ex=[].slice.call(f.querySelectorAll('.exemplaire')), doc=ex[0].firstElementChild;
   function essayer(large,haut,mini,maxi){
     for(var w=mini;w<=maxi;w+=10){
@@ -7030,9 +7056,9 @@ DEUX_EXEMPLAIRES = """{% macro deux_exemplaires(doc) %}
     return false;
   }
   function ajuster(){
-    /* hauteur utile sans la marge affichée à l'écran, moins 2 % de sécurité pour l'imprimante */
-    if(essayer(ex[0].clientWidth,parseFloat(getComputedStyle(f).height)*0.98,540,780)){return;}
-    f.classList.add('longue'); document.getElementById('page-paysage').remove();
+    /* la moitié du bas est la plus petite ; 2 % de sécurité pour l'imprimante */
+    if(essayer(ex[0].clientWidth,ex[1].clientHeight*0.98,640,1160)){return;}
+    f.classList.add('longue'); document.getElementById('page-deux').remove();
     document.querySelector('.avis-long').style.display='';
     essayer(ex[0].clientWidth,269*96/25.4*0.98,ex[0].clientWidth,980);   /* A4 portrait, marges de 14 mm */
   }
