@@ -46,7 +46,7 @@ def _charger_cle_secrete():
 app.secret_key = _charger_cle_secrete()
 app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax")
 
-# Informations affichées sur le bon de vente (à compléter / adapter)
+# Informations affichées sur le bon de sortie (à compléter / adapter)
 ENTREPRISE_NOM = "ISRA - Productions"
 ENTREPRISE_ADRESSE = "Route du Front de Terre, BP 2057 LNERV Hann"
 ENTREPRISE_TEL = "33 832 27 62"
@@ -76,7 +76,11 @@ CATALOGUE = (("ANABOT C", "bactérien", 120), ("CARBOSYMPTO", "bactérien", 25),
              ("CLAVESEC", "viral", 25), ("I-2 (New Castle)", "viral", 22), ("POLYEQUIPESTE", "viral", 1400),
              ("PPR", "viral", 30), ("T1/44", "bactérien", 40), ("PASTEURELLOX", "bactérien", 25),
              ("PASTEURELLAD", "bactérien", 25), ("CARBEQUIN", "bactérien", 0))
-MODES_VENTE = {"comptant": "Vente au comptant", "terme": "Vente à terme", "commande": "Commande livrée"}
+MODES_VENTE = {"comptant": "Vente au comptant", "etranger": "Vente à l'étranger", "terme": "Vente à terme",
+               "commande": "Commande livrée"}
+MODES_CAISSE = ("comptant", "etranger", "terme")   # ventes saisies à la caisse
+MODES_PAYES = ("comptant", "etranger")             # ventes réglées en totalité au moment de la vente
+BORDEREAU_PREMIER_NUMERO = 1                       # numéro du tout premier bordereau de versement
 MODES_PAIEMENT = ("espèces", "mobile money", "virement", "chèque")
 MOTIFS_ENTREE = ("Réception", "Retour")
 MOTIFS_SORTIE = ("Vente", "Destruction", "Don")
@@ -87,7 +91,7 @@ DELAI_INACTIVITE_MIN = 10                       # minutes sans activité avant d
 MAX_ECHECS = 3                                     # tentatives de connexion avant blocage du compte
 # Préfixe du code d'identification (affiché sur les documents) selon le rôle : GS01, RV01, CS01…
 PREFIXES_CODE = {"responsable_stock": "GS", "responsable_vente": "RV", "csa": "CS",
-                 "admin": "AD", "directeur": "DI", "qualite": "QL"}
+                 "admin": "AD", "directeur": "DI", "qualite": "QL", "caisse": "CA"}
 
 # ---------------------------------------------------------------- Base de données
 SCHEMA = """
@@ -196,6 +200,18 @@ CREATE TABLE IF NOT EXISTS reservations(
   id INTEGER PRIMARY KEY, lot_id INTEGER NOT NULL REFERENCES lots(id),
   client_id INTEGER NOT NULL REFERENCES clients(id), quantite INTEGER NOT NULL,
   date TEXT NOT NULL, user_id INTEGER, note TEXT, actif INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE IF NOT EXISTS reservations_consommees(
+  id INTEGER PRIMARY KEY, vente_id INTEGER NOT NULL REFERENCES ventes(id),
+  reservation_id INTEGER NOT NULL, quantite INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS bordereaux(
+  id INTEGER PRIMARY KEY, numero INTEGER UNIQUE NOT NULL, date TEXT NOT NULL,
+  user_id INTEGER NOT NULL REFERENCES users(id), versement_de TEXT NOT NULL, numero_ordre TEXT,
+  ref_tresorerie TEXT, cheque_ref TEXT, total REAL NOT NULL,
+  annule INTEGER NOT NULL DEFAULT 0, motif_annulation TEXT);
+CREATE TABLE IF NOT EXISTS lignes_bordereau(
+  id INTEGER PRIMARY KEY, bordereau_id INTEGER NOT NULL REFERENCES bordereaux(id),
+  paiement_id INTEGER NOT NULL REFERENCES paiements(id), nature TEXT NOT NULL,
+  montant REAL NOT NULL, mode TEXT, imputation TEXT);
 CREATE TABLE IF NOT EXISTS audit(
   id INTEGER PRIMARY KEY, date TEXT NOT NULL, user_id INTEGER, action TEXT NOT NULL);
 """
@@ -295,9 +311,15 @@ def init_db():
     if "mode" not in cols_ventes:
         con.execute("ALTER TABLE ventes ADD COLUMN mode TEXT NOT NULL DEFAULT 'commande'")
         con.execute("UPDATE ventes SET mode='comptant' WHERE commande_id IS NULL")
-    for colonne in ("echeance", "adresse"):
+    for colonne in ("echeance", "adresse", "pays", "jeton", "definitive_le"):
         if colonne not in cols_ventes:
             con.execute(f"ALTER TABLE ventes ADD COLUMN {colonne} TEXT")
+    # Vente définitive : les ventes déjà enregistrées et les commandes livrées le sont d'office (1) ;
+    # une nouvelle vente de caisse reste modifiable (0) jusqu'à sa validation définitive.
+    if "definitive" not in cols_ventes:
+        con.execute("ALTER TABLE ventes ADD COLUMN definitive INTEGER NOT NULL DEFAULT 1")
+    # Jeton du formulaire de caisse : le même formulaire ne peut enregistrer qu'une seule vente
+    con.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_ventes_jeton ON ventes(jeton)")
     # Clients : nature (entreprise / particulier), e-mail, adresse
     cols_clients = {r[1] for r in con.execute("PRAGMA table_info(clients)")}
     for colonne in ("nature", "email", "adresse"):
@@ -332,6 +354,12 @@ def init_db():
         con.commit()
     amorcer_catalogue(con)
     reprise_suivi(con)
+    # Compte d'exemple pour la caisse : créé une seule fois (mot de passe à changer à la 1re connexion)
+    if not con.execute("SELECT 1 FROM parametres WHERE cle='init_compte_caisse'").fetchone():
+        if not con.execute("SELECT 1 FROM users WHERE role='caisse' OR lower(username)='caisse'").fetchone():
+            con.execute("INSERT INTO users(username, password_hash, role, actif, doit_changer_mdp)"
+                        " VALUES ('caisse', ?, 'caisse', 1, 1)", (generate_password_hash(MDP_STANDARD),))
+        con.execute("INSERT INTO parametres(cle, valeur) VALUES ('init_compte_caisse', '1')")
     for uid, role in con.execute("SELECT id, role FROM users WHERE code IS NULL ORDER BY id").fetchall():
         con.execute("UPDATE users SET code=? WHERE id=?", (prochain_code(con, role), uid))
     con.commit()
@@ -490,6 +518,7 @@ ROLES = {
     "csa": "CSA",
     "directeur": "Directeur",
     "qualite": "Qualité",
+    "caisse": "Caisse",
 }
 
 # Séparation des responsabilités : qui peut faire quoi (modifiable ici, en un seul endroit).
@@ -500,9 +529,11 @@ ROLES = {
 #  - csa               : consulte et valide les ventes (factures contrôlées par le responsable stock).
 #  - directeur         : consultation uniquement (n'intervient pas dans le circuit de vente).
 #  - qualite           : consultation du stock, des alertes et des péremptions.
+#  - caisse            : factures de la vendeuse, bordereaux de versement, inventaire des ventes, messagerie.
 LECTURE_STOCK = ("admin", "responsable_stock", "csa", "directeur", "qualite")
 LECTURE_VENTES = ("admin", "responsable_vente", "csa", "directeur")
 DROITS = {
+    "stock_consulter": tuple(x for x in ROLES if x != "caisse"),   # tableau de bord, lots et export du stock
     "vaccins_voir": LECTURE_STOCK,
     "vaccins_gerer": ("responsable_stock",),        # ajouter / archiver un vaccin
     "lots_gerer": ("responsable_stock",),           # réception d'un lot, changement de statut
@@ -520,6 +551,11 @@ DROITS = {
     "ventes_voir": LECTURE_VENTES,
     "ventes_saisir": ("responsable_vente", "csa"),        # caisse : vente au comptant / à terme
     "paiements_saisir": ("responsable_vente", "csa"),     # encaissement des ventes à terme
+    "factures_vente_voir": LECTURE_VENTES + ("caisse",),  # factures des ventes de caisse
+    "ventes_inventaire_voir": LECTURE_VENTES + ("caisse",),   # doses et montants vendus par vaccin
+    "bordereaux_voir": ("caisse", "admin", "csa", "directeur"),
+    "bordereaux_saisir": ("caisse",),               # établir un bordereau de versement
+    "bordereaux_annuler": ("admin",),               # annuler un bordereau établi par erreur
     "commandes_voir": ("admin", "responsable_vente", "responsable_stock", "csa", "directeur"),
     "commandes_saisir": ("responsable_vente",),     # créer, modifier, annuler, transmettre une commande
     "commandes_controler": ("responsable_stock",),  # étape 3 : contrôle et génération de la facture
@@ -645,7 +681,9 @@ RUBRIQUES = (("index", "accueil", "Pilotage", "Tableau de bord"), ("rapport", "g
              ("lot", "seringue", "Stock", "Vaccins & lots"), ("vaccin", "seringue", "Stock", "Catalogue des vaccins"),
              ("mouvement", "echange", "Stock", "Entrées / sorties"), ("inventaire", "inventaire", "Stock", "Inventaire"),
              ("article", "outils", "Stock", "Articles"), ("caisse", "panier", "Vente", "Caisse"),
-             ("commande", "recu", "Vente", "Commandes"), ("vente", "billets", "Vente", "Ventes"),
+             ("commande", "recu", "Vente", "Commandes"), ("ventes_inventaire", "inventaire", "Vente", "Inventaire des ventes"),
+             ("vente", "billets", "Vente", "Ventes"), ("encaissement", "recu", "Vente", "Factures de vente"),
+             ("bordereau", "billets", "Vente", "Bordereaux de versement"),
              ("facture", "fichier", "Vente", "Factures"), ("client", "utilisateurs", "Vente", "Clients"),
              ("message", "mail", "Communication", "Messagerie"), ("referentiel", "dossier", "Administration", "Référentiels"),
              ("ref_", "dossier", "Administration", "Référentiels"), ("utilisateur", "bouclier", "Administration", "Utilisateurs"),
@@ -771,8 +809,9 @@ def dispo_pour(lot, mes_reservations):
     return max(0, lot["stock"] - (lot["reserve"] - mes_reservations.get(lot["id"], 0)))
 
 
-def consommer_reservation(con, lot_id, client_id, prise):
-    """Une vente au client qui a réservé réduit d'autant sa réservation."""
+def consommer_reservation(con, lot_id, client_id, prise, vente_id=None):
+    """Une vente au client qui a réservé réduit d'autant sa réservation.
+    Avec vente_id, la quantité prise est notée pour pouvoir la rendre si la vente est modifiée."""
     reste = prise
     for r in con.execute("SELECT id, quantite FROM reservations WHERE lot_id=? AND client_id=? AND actif=1"
                          " ORDER BY id", (lot_id, client_id)).fetchall():
@@ -781,6 +820,9 @@ def consommer_reservation(con, lot_id, client_id, prise):
         pris = min(reste, r["quantite"])
         con.execute("UPDATE reservations SET quantite=?, actif=? WHERE id=?",
                     (r["quantite"] - pris, 1 if r["quantite"] > pris else 0, r["id"]))
+        if vente_id and pris:
+            con.execute("INSERT INTO reservations_consommees(vente_id, reservation_id, quantite) VALUES (?,?,?)",
+                        (vente_id, r["id"], pris))
         reste -= pris
 
 
@@ -1002,6 +1044,8 @@ def donnees_graphiques():
 @app.route("/")
 @login_required
 def index():
+    if not droit("stock_consulter"):   # le compte caisse arrive directement sur les factures
+        return redirect(url_for("encaissement_factures"))
     alertes = []
     n_lots = n_perimes = n_proches = 0
     prochaines = []
@@ -1058,6 +1102,10 @@ def index():
     non_lus = query("SELECT COUNT(*) AS n FROM messages WHERE destinataire_id=? AND lu=0",
                     (session["user"]["id"],), one=True)["n"]
     reste_encaisser, nb_retard = creances() if droit("ventes_voir") else (0, 0)
+    if droit("ventes_saisir"):
+        n_conf = query("SELECT COUNT(*) AS n FROM ventes WHERE definitive=0", one=True)["n"]
+        if n_conf:
+            alertes.append(("warning", f"{n_conf} vente(s) à valider définitivement"))
     if nb_retard:
         alertes.append(("danger", f"{nb_retard} vente(s) à terme en retard de paiement"))
     stats = {"a_encaisser": f"{reste_encaisser:,.0f}".replace(",", " "), "nb_retard": nb_retard, "doses": sum(utilisables.values()), "nb_vaccins": len(vaccins),
@@ -1249,7 +1297,7 @@ def fournisseur_par_nom(nom):
 
 
 @app.route("/lots", methods=["GET", "POST"])
-@login_required
+@roles(*DROITS["stock_consulter"])
 def lots():
     if request.method == "POST":
         if not peut_gerer():
@@ -1315,7 +1363,7 @@ def lots():
 
 
 @app.route("/lots/<int:lot_id>", methods=["GET", "POST"])
-@login_required
+@roles(*DROITS["stock_consulter"])
 def lot_detail(lot_id):
     lot = query(STOCK_SQL + " WHERE l.id=?", (lot_id,), one=True)
     if lot is None:
@@ -3974,7 +4022,7 @@ def utilisateur_role(uid):
     return redirect(url_for("utilisateurs"))
 
 
-# ---------------------------------------------------------------- Bon de vente imprimable
+# ---------------------------------------------------------------- Bon de sortie imprimable
 @app.template_filter("nombre")
 def filtre_nombre(n):
     """12345.0 -> « 12 345 » ; 12.5 -> « 12,50 »."""
@@ -4008,13 +4056,15 @@ def vente_bon(vente_id):
     if v is None:
         flash("Vente introuvable.", "danger")
         return redirect(url_for("ventes"))
+    if not v["definitive"]:
+        return vente_non_validee(vente_id)
     lignes = query("SELECT lv.quantite, lv.prix_unitaire, lv.quantite*lv.prix_unitaire AS montant,"
                    " va.nom AS vaccin, va.temp_min, va.temp_max, l.numero_lot, l.date_peremption"
                    " FROM lignes_vente lv JOIN lots l ON l.id=lv.lot_id"
                    " JOIN vaccins va ON va.id=l.vaccin_id WHERE lv.vente_id=? ORDER BY lv.id",
                    (vente_id,))
     return render_template(
-        "vente_bon.html", v=v, lignes=lignes, numero=f"BV-{vente_id:05d}",
+        "vente_bon.html", v=v, lignes=lignes, numero=f"BS-{vente_id:05d}",
         date_vente=datetime.fromisoformat(v["date"]).strftime("%d/%m/%Y à %H:%M"),
         total=sum(l["montant"] for l in lignes), qte=sum(l["quantite"] for l in lignes),
         imprime_le=datetime.now().strftime("%d/%m/%Y à %H:%M"), devise=DEVISE,
@@ -4113,7 +4163,7 @@ def classeur_excel(nom_feuille, titre, entetes, lignes, largeurs, fichier,
 
 
 @app.route("/export/stock.xlsx")
-@login_required
+@roles(*DROITS["stock_consulter"])
 def export_stock():
     from openpyxl.styles import Font, PatternFill
     lignes = []
@@ -4198,8 +4248,8 @@ def clients():
 
 
 def etat_paiement(mode, total, paye, echeance):
-    """(solde restant, état) : une vente au comptant est payée ; une vente à terme se suit jusqu'au solde."""
-    if mode == "comptant":
+    """(solde restant, état) : une vente au comptant ou à l'étranger est payée ; une vente à terme se suit jusqu'au solde."""
+    if mode in MODES_PAYES:
         return 0, "payée"
     if mode != "terme":
         return 0, ""
@@ -4221,7 +4271,7 @@ def ventes():
     statut = request.args.get("statut", "")
     where, args = clause_ventes(flt)
     liste = []
-    for v in query("SELECT v.id, v.date, v.mode, v.echeance, c.nom AS client, u.username, v.commande_id,"
+    for v in query("SELECT v.id, v.date, v.mode, v.echeance, v.definitive, c.nom AS client, u.username, v.commande_id,"
                    " (SELECT numero FROM commandes WHERE id=v.commande_id) AS commande_numero,"
                    " SUM(lv.quantite) AS qte,"
                    " SUM(lv.quantite*lv.prix_unitaire) AS total,"
@@ -4229,6 +4279,8 @@ def ventes():
                    + VENTES_FROM + where + " GROUP BY v.id ORDER BY v.id DESC", args):
         solde, etat = etat_paiement(v["mode"], v["total"], v["paye"], v["echeance"])
         if statut == "impayees" and etat not in ETATS_IMPAYES:
+            continue
+        if statut == "a_valider" and v["definitive"]:
             continue
         liste.append(dict(v, solde=solde, etat=etat))
     return render_template("ventes.html", ventes=liste, flt=flt, fq=filtres_actifs(flt), statut=statut,
@@ -4275,17 +4327,41 @@ def vente_detail(vente_id):
 
 
 @app.route("/ventes/<int:vente_id>/facture")
-@roles(*DROITS["ventes_voir"])
+@roles(*DROITS["factures_vente_voir"])
 def vente_facture(vente_id):
     d = charger_vente(vente_id)
     if d is None:
         flash("Vente introuvable.", "danger")
-        return redirect(url_for("ventes"))
+        return redirect(url_for("index"))
+    if not d["v"]["definitive"]:
+        return vente_non_validee(vente_id)
     return render_template(
         "facture_vente.html", lettres=nombre_en_lettres(d["total"]), vides=max(0, 14 - len(d["regroupees"])),
         date_vente=datetime.fromisoformat(d["v"]["date"]).strftime("%d/%m/%Y"), devise=DEVISE,
         imprime_le=datetime.now().strftime("%d/%m/%Y à %H:%M"), MODES_VENTE=MODES_VENTE,
         societe={"nom": ENTREPRISE_NOM, "adresse": ENTREPRISE_ADRESSE, "tel": ENTREPRISE_TEL}, **d)
+
+
+def vente_non_validee(vente_id):
+    """La facture et le bon de sortie n'existent qu'une fois la vente définitive."""
+    flash("Cette vente n'est pas encore définitive : la facture et le bon de sortie seront disponibles "
+          "après la validation.", "warning")
+    return redirect(url_for("vente_detail", vente_id=vente_id) if droit("ventes_voir") else url_for("index"))
+
+
+@app.route("/ventes/<int:vente_id>/definitive", methods=["POST"])
+@roles(*DROITS["ventes_saisir"])
+def vente_definitive(vente_id):
+    con = db()
+    n = con.execute("UPDATE ventes SET definitive=1, definitive_le=? WHERE id=? AND definitive=0",
+                    (now(), vente_id)).rowcount
+    con.commit()
+    if not n:
+        flash("Cette vente est introuvable ou déjà définitive.", "warning")
+        return redirect(url_for("ventes"))
+    audit(f"Vente n°{vente_id:07d} validée définitivement (bon de sortie BS-{vente_id:05d})")
+    flash("Vente définitive. Le bon de sortie est généré : vous pouvez l'imprimer.", "success")
+    return redirect(url_for("vente_bon", vente_id=vente_id))
 
 
 @app.route("/ventes/<int:vente_id>/paiement", methods=["POST"])
@@ -4295,6 +4371,9 @@ def vente_paiement(vente_id):
     d = charger_vente(vente_id)
     if d is None or d["v"]["mode"] != "terme":
         flash("Seules les ventes à terme se règlent par versements.", "danger")
+        return retour
+    if not d["v"]["definitive"]:
+        flash("Validez d'abord la vente définitivement avant d'enregistrer un versement.", "warning")
         return retour
     montant = decimal(request.form.get("montant", ""))
     mode = request.form.get("mode_paiement", "")
@@ -4325,9 +4404,49 @@ def creances():
     return reste, retard
 
 
-def enregistrer_vente_caisse(mode, s):
-    """Enregistre une vente de caisse (comptant ou à terme) : stock décrémenté sur le champ (FEFO).
-    Renvoie (vente_id, erreur)."""
+def defaire_vente(con, vente_id):
+    """Annule les effets d'une vente non définitive (stock, réservations, paiement) SANS valider la
+    transaction : l'appelant réenregistre la vente corrigée ou fait un rollback. Renvoie False si la
+    vente n'est pas modifiable."""
+    # cet UPDATE prend aussi le verrou d'écriture : la vente ne peut plus devenir définitive entre-temps
+    if not con.execute("UPDATE ventes SET definitive=0 WHERE id=? AND definitive=0 AND commande_id IS NULL",
+                       (vente_id,)).rowcount:
+        return False
+    for rc in con.execute("SELECT reservation_id, quantite FROM reservations_consommees WHERE vente_id=?",
+                          (vente_id,)).fetchall():
+        # une réservation annulée entre-temps (inactive mais non épuisée) n'est pas réactivée
+        con.execute("UPDATE reservations SET quantite=quantite+?, actif=1 WHERE id=? AND (actif=1 OR quantite=0)",
+                    (rc["quantite"], rc["reservation_id"]))
+    for table in ("reservations_consommees", "mouvements", "lignes_vente", "paiements"):
+        con.execute(f"DELETE FROM {table} WHERE vente_id=?", (vente_id,))
+    return True
+
+
+def modifier_vente_caisse(vente_id, mode, s):
+    """Remplace le contenu d'une vente non définitive (même numéro, même date). Tout ou rien :
+    en cas d'erreur, la vente d'origine reste intacte. Renvoie (vente_id, erreur)."""
+    avant = charger_vente(vente_id)
+    con = db()
+    try:
+        if avant is None or not defaire_vente(con, vente_id):
+            con.rollback()
+            return None, "Cette vente est définitive : elle ne peut plus être modifiée."
+        vid, erreur = enregistrer_vente_caisse(mode, s, avant["v"])
+        if erreur:
+            con.rollback()
+            return None, erreur
+    except Exception:
+        con.rollback()
+        raise
+    detail = ", ".join(f"{l['vaccin']} × {l['quantite']}" for l in avant["regroupees"])
+    audit(f"Vente n°{vente_id:07d} modifiée ; avant : {avant['v']['client']}, {detail}, "
+          f"{filtre_nombre(avant['total'])} {DEVISE}")
+    return vid, None
+
+
+def enregistrer_vente_caisse(mode, s, existante=None):
+    """Enregistre une vente de caisse (comptant, étranger ou à terme) : stock décrémenté sur le champ (FEFO).
+    existante : vente à réécrire, déjà vidée par defaire_vente(). Renvoie (vente_id, erreur)."""
     uid, aujourd_hui = session["user"]["id"], date.today().isoformat()
     lignes = []
     for l in s["lignes"]:
@@ -4361,6 +4480,9 @@ def enregistrer_vente_caisse(mode, s):
     total = sum(q * p for _v, q, p in lignes)
     nom_client = re.sub(r"\s+", " ", s["client_nom"]).strip()[:120]
     adresse = s["client_adresse"].strip()[:200]
+    pays = re.sub(r"\s+", " ", s.get("pays", "")).strip()[:80] if mode == "etranger" else ""
+    if mode == "etranger" and not (nom_client and pays):
+        return None, "Pour une vente à l'étranger, le nom du client et le pays de destination sont obligatoires."
     echeance, acompte = None, 0
     if mode == "terme":
         if not nom_client:
@@ -4387,10 +4509,16 @@ def enregistrer_vente_caisse(mode, s):
         else:
             client_id = con.execute("INSERT INTO clients(nom, type, telephone, nature, adresse) VALUES (?,?,?,?,?)",
                                     (nom_client, "", s["client_tel"].strip()[:40], "particulier", adresse)).lastrowid
-        vente_id = con.execute("INSERT INTO ventes(client_id, date, user_id, mode, echeance, adresse)"
-                               " VALUES (?,?,?,?,?,?)",
-                               (client_id, now(), uid, mode, echeance.isoformat() if echeance else None,
-                                adresse or None)).lastrowid
+        moment = existante["date"] if existante else now()
+        valeurs = (client_id, mode, echeance.isoformat() if echeance else None, adresse or None, pays or None)
+        if existante:
+            vente_id = existante["id"]
+            con.execute("UPDATE ventes SET client_id=?, mode=?, echeance=?, adresse=?, pays=? WHERE id=?",
+                        valeurs + (vente_id,))
+        else:
+            vente_id = con.execute("INSERT INTO ventes(client_id, mode, echeance, adresse, pays, date, user_id,"
+                                   " jeton, definitive) VALUES (?,?,?,?,?,?,?,?,0)",
+                                   valeurs + (moment, uid, s.get("jeton") or None)).lastrowid
         lots = {}
         mes_res = reservations_client(client_id)
         for v, qte, prix in lignes:
@@ -4407,20 +4535,26 @@ def enregistrer_vente_caisse(mode, s):
                             (vente_id, lot["id"], prise, prix))
                 con.execute("INSERT INTO mouvements(lot_id, type, quantite, motif, date, user_id, vente_id)"
                             " VALUES (?,?,?,?,?,?,?)",
-                            (lot["id"], "SORTIE", prise, f"{MODES_VENTE[mode]} n°{vente_id:07d}", now(), uid, vente_id))
-                consommer_reservation(con, lot["id"], client_id, prise)
+                            (lot["id"], "SORTIE", prise, f"{MODES_VENTE[mode]} n°{vente_id:07d}", moment, uid, vente_id))
+                consommer_reservation(con, lot["id"], client_id, prise, vente_id)
                 lot["stock"] -= prise
                 reste -= prise
             if reste > 0:
                 raise ValueError("stock insuffisant")
-        encaisse = total if mode == "comptant" else acompte
+        encaisse = total if mode in MODES_PAYES else acompte
         if encaisse > 0:
             con.execute("INSERT INTO paiements(vente_id, montant, mode, date, user_id) VALUES (?,?,?,?,?)",
-                        (vente_id, encaisse, mode_paiement, now(), uid))
+                        (vente_id, encaisse, mode_paiement, moment, uid))
         con.commit()
     except ValueError:
         con.rollback()
         return None, "Vente annulée : le stock a changé pendant l'opération. Aucun mouvement n'a été enregistré."
+    except sqlite3.IntegrityError:
+        con.rollback()
+        deja = vente_du_jeton(s.get("jeton"))   # double clic : la première demande a déjà créé la vente
+        if deja and not existante:
+            return deja, None
+        raise
     except Exception:
         con.rollback()
         raise
@@ -4434,35 +4568,287 @@ def enregistrer_vente_caisse(mode, s):
     return vente_id, None
 
 
+def vente_du_jeton(jeton):
+    """Vente déjà enregistrée avec ce formulaire, ou None."""
+    v = query("SELECT id FROM ventes WHERE jeton=?", (jeton,), one=True) if jeton else None
+    return v["id"] if v else None
+
+
+def lire_saisie_caisse():
+    f = request.form
+    saisie = {k: f.get(k, "") for k in ("client_nom", "client_adresse", "client_tel", "echeance", "acompte",
+                                        "mode_paiement", "pays", "jeton")}
+    saisie["lignes"] = [{"nom": n, "quantite": q, "prix": p} for n, q, p in
+                        zip_longest(f.getlist("ligne_vaccin"), f.getlist("ligne_quantite"), f.getlist("ligne_prix"),
+                                    fillvalue="")]
+    return saisie
+
+
+def page_caisse(mode, saisie, modif=None):
+    """Formulaire de caisse ; modif = vente en cours de correction (résultat de charger_vente)."""
+    vendable = stocks_utilisables()
+    if modif:   # les doses de la vente corrigée redeviennent disponibles pour elle
+        for l in query("SELECT l.vaccin_id, SUM(lv.quantite) AS q FROM lignes_vente lv JOIN lots l ON l.id=lv.lot_id"
+                       " WHERE lv.vente_id=? AND l.statut='conforme' AND l.date_peremption >= ? GROUP BY l.vaccin_id",
+                       (modif["v"]["id"], date.today().isoformat())):
+            vendable[l["vaccin_id"]] = vendable.get(l["vaccin_id"], 0) + l["q"]
+    catalogue = [{"nom": v["nom"], "prix": v["prix_unitaire"], "stock": vendable.get(v["id"], 0)}
+                 for v in query("SELECT id, nom, prix_unitaire FROM vaccins WHERE actif=1 ORDER BY nom COLLATE NOCASE")]
+    rep = app.make_response(render_template(
+        "caisse.html", mode=mode, saisie=saisie, catalogue=catalogue, modif=modif,
+        jeton=(saisie or {}).get("jeton") or secrets.token_hex(16),
+        clients=query("SELECT nom, adresse, telephone FROM clients ORDER BY nom COLLATE NOCASE"),
+        MODES_PAIEMENT=MODES_PAIEMENT, MODES_CAISSE=MODES_CAISSE, MODES_VENTE=MODES_VENTE,
+        echeance_defaut=(date.today() + timedelta(days=30)).isoformat()))
+    rep.headers["Cache-Control"] = "no-store"   # « Retour » redonne un formulaire neuf, jamais l'ancienne vente
+    return rep
+
+
 @app.route("/ventes/caisse", methods=["GET", "POST"])
 @roles(*DROITS["ventes_saisir"])
 def caisse():
-    f = request.form
-    mode = f.get("mode") or request.args.get("mode") or "comptant"
-    if mode not in ("comptant", "terme"):
+    mode = request.form.get("mode") or request.args.get("mode") or "comptant"
+    if mode not in MODES_CAISSE:
         mode = "comptant"
     saisie = None
     if request.method == "POST":
-        saisie = {k: f.get(k, "") for k in ("client_nom", "client_adresse", "client_tel", "echeance", "acompte",
-                                            "mode_paiement")}
-        saisie["lignes"] = [{"nom": n, "quantite": q, "prix": p} for n, q, p in
-                            zip_longest(f.getlist("ligne_vaccin"), f.getlist("ligne_quantite"), f.getlist("ligne_prix"),
-                                        fillvalue="")]
+        saisie = lire_saisie_caisse()
+        deja = vente_du_jeton(saisie["jeton"])
+        if deja:
+            flash(f"Ce formulaire a déjà servi à enregistrer la vente n°{deja:07d} : rien n'a été enregistré en double. "
+                  "Pour une autre vente, ouvrez une nouvelle page Caisse.", "warning")
+            return redirect(url_for("vente_detail", vente_id=deja))
         vente_id, erreur = enregistrer_vente_caisse(mode, saisie)
         if not erreur:
-            flash(f"{MODES_VENTE[mode]} enregistrée ; le stock a été décrémenté. Facture prête à imprimer.", "success")
-            return redirect(url_for("vente_facture", vente_id=vente_id))
+            flash(f"{MODES_VENTE[mode]} enregistrée ; le stock a été décrémenté. Vérifiez-la, puis validez-la "
+                  "ou modifiez-la.", "success")
+            return redirect(url_for("vente_detail", vente_id=vente_id))
         flash(erreur, "danger")
-    vendable = stocks_utilisables()
-    catalogue = [{"nom": v["nom"], "prix": v["prix_unitaire"], "stock": vendable.get(v["id"], 0)}
-                 for v in query("SELECT id, nom, prix_unitaire FROM vaccins WHERE actif=1 ORDER BY nom COLLATE NOCASE")]
-    return render_template("caisse.html", mode=mode, saisie=saisie, catalogue=catalogue,
-                           clients=query("SELECT nom, adresse, telephone FROM clients ORDER BY nom COLLATE NOCASE"),
-                           MODES_PAIEMENT=MODES_PAIEMENT,
-                           echeance_defaut=(date.today() + timedelta(days=30)).isoformat())
+    return page_caisse(mode, saisie)
 
 
-NIVEAUX_PURGE = (("ventes", "Ventes et commandes (ventes, paiements, commandes, factures, livraisons). "
+@app.route("/ventes/<int:vente_id>/modifier", methods=["GET", "POST"])
+@roles(*DROITS["ventes_saisir"])
+def vente_modifier(vente_id):
+    d = charger_vente(vente_id)
+    if d is None:
+        flash("Vente introuvable.", "danger")
+        return redirect(url_for("ventes"))
+    if d["v"]["definitive"]:
+        flash("Cette vente est définitive : elle ne peut plus être modifiée.", "danger")
+        return redirect(url_for("vente_detail", vente_id=vente_id))
+    mode = request.form.get("mode") or request.args.get("mode") or d["v"]["mode"]
+    if mode not in MODES_CAISSE:
+        mode = "comptant"
+    if request.method == "POST":
+        saisie = lire_saisie_caisse()
+        _vid, erreur = modifier_vente_caisse(vente_id, mode, saisie)
+        if not erreur:
+            flash("Vente corrigée ; le stock et le paiement ont été mis à jour. Vérifiez-la, puis validez-la.", "success")
+            return redirect(url_for("vente_detail", vente_id=vente_id))
+        flash(erreur, "danger")
+    else:
+        def champ(n):
+            return str(int(n) if n == int(n) else n).replace(".", ",")
+        v = d["v"]
+        saisie = {"client_nom": v["client"], "client_adresse": d["adresse"], "client_tel": v["client_tel"] or "",
+                  "echeance": v["echeance"] or "", "pays": v["pays"] or "",
+                  "acompte": champ(d["paye"]) if v["mode"] == "terme" and d["paye"] else "",
+                  "mode_paiement": d["paiements"][0]["mode"] if d["paiements"] else "",
+                  "lignes": [{"nom": l["vaccin"], "quantite": l["quantite"], "prix": champ(l["prix_unitaire"])}
+                             for l in d["regroupees"]]}
+    return page_caisse(mode, saisie, modif=d)
+
+
+# ---------------------------------------------------------------- Inventaire des ventes
+def periode_demandee(defaut_mois=True):
+    """(du, au) lus dans l'URL ; une date invalide est ignorée. Sans aucun filtre : le mois en cours."""
+    res = []
+    for nom in ("du", "au"):
+        try:
+            res.append(date.fromisoformat(request.args.get(nom, "")).isoformat())
+        except ValueError:
+            res.append("")
+    if defaut_mois and "du" not in request.args and "au" not in request.args:
+        res = [date.today().replace(day=1).isoformat(), date.today().isoformat()]
+    return res
+
+
+def inventaire_des_ventes():
+    """Doses et montants des ventes définitives, par vaccin, sur la période et le mode demandés."""
+    du, au = periode_demandee()
+    mode = request.args.get("mode", "")
+    flt = {"q": "", "vaccin_id": "", "vendeur_id": "", "du": du, "au": au,
+           "mode": mode if mode in MODES_VENTE else ""}
+    where, args = clause_ventes(flt)
+    lignes = query("SELECT va.nom AS vaccin, va.type, COUNT(DISTINCT v.id) AS nb_ventes, SUM(lv.quantite) AS doses,"
+                   " SUM(lv.quantite*lv.prix_unitaire) AS montant" + VENTES_FROM + where +
+                   " AND v.definitive=1 GROUP BY va.id ORDER BY va.nom COLLATE NOCASE", args)
+    return flt, lignes
+
+
+@app.route("/ventes/inventaire")
+@roles(*DROITS["ventes_inventaire_voir"])
+def ventes_inventaire():
+    flt, lignes = inventaire_des_ventes()
+    types = {}
+    for l in lignes:
+        t = types.setdefault(l["type"], {"doses": 0, "montant": 0})
+        t["doses"] += l["doses"]
+        t["montant"] += l["montant"]
+    return render_template("ventes_inventaire.html", flt=flt, lignes=lignes, types=types, MODES_VENTE=MODES_VENTE,
+                           doses=sum(l["doses"] for l in lignes), montant=sum(l["montant"] for l in lignes),
+                           a_valider=query("SELECT COUNT(*) AS n FROM ventes WHERE definitive=0", one=True)["n"])
+
+
+@app.route("/export/inventaire-ventes.xlsx")
+@roles(*DROITS["ventes_inventaire_voir"])
+def export_ventes_inventaire():
+    flt, lignes = inventaire_des_ventes()
+    titre = "Inventaire des ventes"
+    if flt["du"]:
+        titre += f" du {filtre_date_fr(flt['du'])}"
+    if flt["au"]:
+        titre += f" au {filtre_date_fr(flt['au'])}"
+    return classeur_excel("Inventaire des ventes", titre,
+                          ["Vaccin", "Type de vaccin", "Nombre de doses", f"Montant ({DEVISE})"],
+                          [[l["vaccin"], l["type"], l["doses"], float(l["montant"])] for l in lignes],
+                          [30, 20, 18, 20], "inventaire_ventes", colonnes_total=(3, 4))
+
+
+# ---------------------------------------------------------------- Caisse : factures et bordereaux de versement
+# Un paiement est « versé » dès qu'il figure sur un bordereau non annulé : il ne peut plus être repris ailleurs.
+BORDEREAU_DU_PAIEMENT = ("(SELECT b.id FROM lignes_bordereau lb JOIN bordereaux b ON b.id=lb.bordereau_id"
+                         " WHERE lb.paiement_id=p.id AND b.annule=0)")
+
+
+@app.route("/encaissements/factures")
+@roles(*DROITS["factures_vente_voir"])
+def encaissement_factures():
+    du, au = periode_demandee()
+    q = request.args.get("q", "").strip()
+    where, args = clause_ventes({"q": q, "vaccin_id": "", "vendeur_id": "", "mode": "", "du": du, "au": au})
+    liste = []
+    for v in query("SELECT v.id, v.date, v.mode, v.echeance, c.nom AS client, u.username,"
+                   " SUM(lv.quantite*lv.prix_unitaire) AS total,"
+                   " (SELECT COALESCE(SUM(p.montant), 0) FROM paiements p WHERE p.vente_id=v.id) AS paye,"
+                   " (SELECT COALESCE(SUM(p.montant), 0) FROM paiements p WHERE p.vente_id=v.id"
+                   "  AND " + BORDEREAU_DU_PAIEMENT + " IS NULL) AS a_verser"
+                   + VENTES_FROM + where + " AND v.definitive=1 AND v.mode<>'commande'"
+                   " GROUP BY v.id ORDER BY v.id DESC", args):
+        liste.append(dict(v, etat=etat_paiement(v["mode"], v["total"], v["paye"], v["echeance"])[1]))
+    return render_template("encaissement_factures.html", ventes=liste, q=q, du=du, au=au, MODES_VENTE=MODES_VENTE,
+                           total=sum(v["total"] for v in liste), a_verser=sum(v["a_verser"] for v in liste))
+
+
+def paiements_a_verser(con):
+    """Encaissements des ventes définitives qui ne figurent sur aucun bordereau valable."""
+    return con.execute(
+        "SELECT p.id, p.montant, p.mode, p.date, v.id AS vente_id, v.date AS date_vente, c.nom AS client, u.username,"
+        " (SELECT SUM(lv.quantite*lv.prix_unitaire) FROM lignes_vente lv WHERE lv.vente_id=v.id) AS total_facture"
+        " FROM paiements p JOIN ventes v ON v.id=p.vente_id JOIN clients c ON c.id=v.client_id"
+        " JOIN users u ON u.id=v.user_id WHERE v.definitive=1 AND " + BORDEREAU_DU_PAIEMENT +
+        " IS NULL ORDER BY p.date, p.id").fetchall()
+
+
+@app.route("/bordereaux")
+@roles(*DROITS["bordereaux_voir"])
+def bordereaux():
+    attente = paiements_a_verser(db())
+    return render_template("bordereaux.html", nb_attente=len(attente), attente=sum(p["montant"] for p in attente),
+                           bordereaux=query("SELECT b.*, COALESCE(u.code, u.username) AS par,"
+                                            " (SELECT COUNT(*) FROM lignes_bordereau lb WHERE lb.bordereau_id=b.id) AS nb"
+                                            " FROM bordereaux b JOIN users u ON u.id=b.user_id ORDER BY b.numero DESC"))
+
+
+def creer_bordereau(f):
+    """Crée le bordereau à partir du formulaire ; renvoie (id, erreur)."""
+    versement_de = re.sub(r"\s+", " ", f.get("versement_de", "")).strip()[:120]
+    choisis = {int(x) for x in f.getlist("paiement") if x.isdigit()}
+    if not versement_de:
+        return None, "Indiquez de qui vient le versement."
+    if not choisis:
+        return None, "Cochez au moins un encaissement."
+    con = db()
+    try:
+        con.execute("BEGIN IMMEDIATE")   # deux bordereaux créés en même temps ne peuvent pas prendre le même paiement
+        lignes = [p for p in paiements_a_verser(con) if p["id"] in choisis]
+        if len(lignes) != len(choisis):
+            con.rollback()
+            return None, "Un encaissement choisi figure déjà sur un autre bordereau. Vérifiez la liste et recommencez."
+        cheque = f.get("cheque_ref", "").strip()[:120]
+        if not any(p["mode"] == "chèque" for p in lignes):
+            cheque = ""
+        dernier = con.execute("SELECT MAX(numero) FROM bordereaux").fetchone()[0]
+        numero = BORDEREAU_PREMIER_NUMERO if dernier is None else dernier + 1
+        bid = con.execute("INSERT INTO bordereaux(numero, date, user_id, versement_de, numero_ordre, ref_tresorerie,"
+                          " cheque_ref, total) VALUES (?,?,?,?,?,?,?,?)",
+                          (numero, now(), session["user"]["id"], versement_de, f.get("numero_ordre", "").strip()[:30],
+                           f.get("ref_tresorerie", "").strip()[:200], cheque,
+                           sum(p["montant"] for p in lignes))).lastrowid
+        for p in lignes:
+            nature = (f"Paiement facture n°{p['vente_id']:07d} du {filtre_date_fr(p['date_vente'])} · {p['client']}"
+                      f" (montant facture : {filtre_nombre(p['total_facture'])})")
+            con.execute("INSERT INTO lignes_bordereau(bordereau_id, paiement_id, nature, montant, mode, imputation)"
+                        " VALUES (?,?,?,?,?,?)", (bid, p["id"], nature, p["montant"], p["mode"],
+                                                  f.get(f"imputation_{p['id']}", "").strip()[:80]))
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
+    audit(f"Bordereau de versement n°{numero:07d} : {len(lignes)} encaissement(s), "
+          f"{filtre_nombre(sum(p['montant'] for p in lignes))} {DEVISE}")
+    return bid, None
+
+
+@app.route("/bordereaux/nouveau", methods=["GET", "POST"])
+@roles(*DROITS["bordereaux_saisir"])
+def bordereau_nouveau():
+    saisie, choisis = {}, None
+    if request.method == "POST":
+        bid, erreur = creer_bordereau(request.form)
+        if not erreur:
+            flash("Bordereau de versement établi : vous pouvez l'imprimer.", "success")
+            return redirect(url_for("bordereau_detail", bid=bid))
+        flash(erreur, "danger")
+        saisie, choisis = request.form, set(request.form.getlist("paiement"))
+    rep = app.make_response(render_template("bordereau_nouveau.html", paiements=paiements_a_verser(db()),
+                                            saisie=saisie, choisis=choisis))
+    rep.headers["Cache-Control"] = "no-store"
+    return rep
+
+
+@app.route("/bordereaux/<int:bid>")
+@roles(*DROITS["bordereaux_voir"])
+def bordereau_detail(bid):
+    b = query("SELECT * FROM bordereaux WHERE id=?", (bid,), one=True)
+    if b is None:
+        flash("Bordereau introuvable.", "danger")
+        return redirect(url_for("bordereaux"))
+    lignes = query("SELECT * FROM lignes_bordereau WHERE bordereau_id=? ORDER BY id", (bid,))
+    modes = {l["mode"] or "espèces" for l in lignes}
+    return render_template("bordereau.html", b=b, lignes=lignes, modes=modes, vides=max(0, 9 - len(lignes)),
+                           autres=sorted(modes - {"espèces", "chèque"}), lettres=nombre_en_lettres(b["total"]))
+
+
+@app.route("/bordereaux/<int:bid>/annuler", methods=["POST"])
+@roles(*DROITS["bordereaux_annuler"])
+def bordereau_annuler(bid):
+    motif = request.form.get("motif", "").strip()[:200]
+    b = query("SELECT * FROM bordereaux WHERE id=? AND annule=0", (bid,), one=True)
+    if b is None:
+        flash("Bordereau introuvable ou déjà annulé.", "danger")
+        return redirect(url_for("bordereaux"))
+    if not motif:
+        flash("Indiquez le motif de l'annulation.", "danger")
+    else:
+        execute("UPDATE bordereaux SET annule=1, motif_annulation=? WHERE id=?", (motif, bid))
+        audit(f"Bordereau de versement n°{b['numero']:07d} annulé ({motif})")
+        flash("Bordereau annulé : ses encaissements peuvent figurer sur un nouveau bordereau.", "success")
+    return redirect(url_for("bordereau_detail", bid=bid))
+
+
+NIVEAUX_PURGE = (("ventes", "Ventes et commandes (ventes, paiements, bordereaux, commandes, factures, livraisons). "
                   "Le stock des lots est rétabli."),
                  ("stock", "Tout ce qui précède + lots, entrées/sorties et inventaires (le catalogue des vaccins est conservé)."),
                  ("tout", "Tout ce qui précède + clients."))
@@ -4494,7 +4880,8 @@ def donnees_essai():
                     fichiers += [r["fichier"] for r in con.execute(
                         "SELECT fichier FROM pieces_jointes WHERE objet=?", (o,))]
                     con.execute("DELETE FROM pieces_jointes WHERE objet=?", (o,))
-                for table in ("livraisons", "historique_commande", "lignes_facture", "factures", "paiements"):
+                for table in ("lignes_bordereau", "bordereaux", "reservations_consommees", "livraisons",
+                              "historique_commande", "lignes_facture", "factures", "paiements"):
                     con.execute(f"DELETE FROM {table}")
                 con.execute("DELETE FROM mouvements WHERE vente_id IS NOT NULL")
                 for table in ("lignes_vente", "ventes", "lignes_commande", "commandes"):
@@ -4893,6 +5280,35 @@ input.recherche{width:100%;max-width:400px;margin:4px 0 12px;padding-left:12px}
 .bon-table tfoot td{font-weight:bold;background:#e4efdb;border-top:2px solid var(--vert)}
 .bon-sign{display:grid;grid-template-columns:1fr 1fr;gap:48px;margin-top:40px}
 .bon-sign>div{border-top:1px solid #333;padding-top:6px;text-align:center;font-size:13px;height:90px}
+.btn-retour{display:inline-flex;align-items:center;gap:6px;margin:0 0 12px;padding:6px 13px 6px 10px;border:1px solid var(--bord);border-radius:9px;background:var(--surface);color:var(--texte-2);font-size:13.5px;font-weight:600;text-decoration:none}
+.btn-retour:hover{border-color:var(--vert);color:var(--vert)}
+.btn-retour .ic{width:16px;height:16px}
+.bdv{max-width:700px;color:#222;font-size:13.5px}
+.bdv-tete{display:grid;grid-template-columns:1.25fr 1fr;gap:24px}
+.bdv-org{display:flex;align-items:center;gap:10px;text-align:center;font-size:12px;line-height:1.35}
+.bdv-org>div{flex:1}.bdv-org img{width:84px;height:auto}.bdv-isra{font-size:16px;letter-spacing:1px}
+.bdv-ref{font-size:12px}.bdv-ref small{color:#222;font-size:10.5px}
+.bdv-champ{display:flex;align-items:flex-end;gap:6px;min-height:24px}
+.bdv-champ span,.bdv-champ b{flex:none}
+.bdv-champ i{flex:1;border-bottom:1.5px dotted #555;min-height:18px;padding:0 4px;font-style:normal;font-weight:600;overflow-wrap:anywhere}
+.bdv-centre{font-weight:700;font-size:13px;margin-top:8px}
+.bdv-titre{text-align:center;font-weight:800;font-size:18px;margin:8px 0 10px}
+.bdv-titre span{color:#c3263a;font-weight:600;letter-spacing:1.5px;margin-left:10px;white-space:nowrap}
+.bdv .bdv-table{width:100%;margin:10px 0 8px;border:4px double #333;border-radius:0;border-collapse:collapse;box-shadow:none;background:transparent;color:#222}
+.bdv .bdv-table th{background:transparent;color:#222;border:1px solid #333;text-align:center;font-weight:600;font-size:12.5px;text-transform:none;letter-spacing:0;padding:6px;position:static}
+.bdv .bdv-table td{background:transparent;color:#222;border:0;border-right:1px solid #333;border-bottom:1.5px dotted #777;padding:5px 8px;font-size:12.5px;height:27px;vertical-align:bottom}
+.bdv .bdv-table th:nth-child(1){width:56%}.bdv .bdv-table th:nth-child(2){width:19%}
+.bdv .bdv-table .num{text-align:right;white-space:nowrap}
+.bdv .bdv-total td{height:78px;vertical-align:top;border-bottom:0;padding-top:10px}
+.bdv .bdv-total td.num{border-top:1.5px solid #333;font-size:14.5px}
+.bdv-total i{font-style:normal;font-weight:600}
+.bdv-note{font-weight:600;font-size:12px;margin:6px 0}
+.bdv-bas{display:grid;grid-template-columns:1fr 1fr;gap:28px}
+.bdv-mode{display:flex;align-items:center;gap:10px;margin:6px 0}
+.bdv-case{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;border:2px solid #333;font-weight:800}
+.bdv-signature{font-weight:600;margin-top:52px}.bdv-signature.droite{margin-top:16px;text-align:center;min-height:60px}
+.bdv-annule{position:absolute;left:0;right:0;top:42%;text-align:center;font-size:84px;font-weight:800;color:rgba(195,38,58,.28);transform:rotate(-24deg);pointer-events:none}
+.a-valider{border-left:4px solid var(--or);margin:14px 0 20px}
 .bon-pied{margin-top:20px;font-size:11px;color:#667;text-align:center;border-top:1px solid #dde5d6;padding-top:8px}
 
 /* Documents imprimables : facture */
@@ -5166,7 +5582,7 @@ html[data-theme=sombre] .theme-btn,html[data-theme=sombre] .flash .fermer,html[d
 <div class="entete-barre">
 <a class="brand" href="{{ url_for('index') }}"><img src="{{ url_for('static', filename='logo.png') }}" alt="ISRA"><span><b>UPVac</b><small>Gestion des vaccins · ISRA</small></span></a>
 <nav class="nav-principale" id="menu" aria-label="Menu principal">
-{% call groupe('Pilotage', 'accueil', ep == 'index' or ep.startswith('rapport')) %}
+{% if droits.stock_consulter %}{% call groupe('Pilotage', 'accueil', ep == 'index' or ep.startswith('rapport')) %}
 {{ lien(url_for('index'), ep == 'index', 'accueil', 'Tableau de bord') }}
 {% if droits.rapports_voir %}{{ lien(url_for('rapports'), ep.startswith('rapport'), 'graphique', 'Rapports') }}{% endif %}
 {% endcall %}
@@ -5175,12 +5591,15 @@ html[data-theme=sombre] .theme-btn,html[data-theme=sombre] .flash .fermer,html[d
 {% if droits.mouvements_voir %}{{ lien(url_for('mouvements'), ep.startswith('mouvement'), 'echange', 'Entrées / sorties') }}{% endif %}
 {% if droits.inventaire_voir %}{{ lien(url_for('inventaires'), ep.startswith('inventaire'), 'inventaire', 'Inventaire') }}{% endif %}
 {% if droits.articles_voir %}{{ lien(url_for('articles'), ep.startswith('article'), 'outils', 'Articles') }}{% endif %}
-{% endcall %}
-{% if droits.clients_voir or droits.commandes_voir or droits.ventes_voir or droits.ventes_saisir or droits.factures_voir %}
-{% call groupe('Vente', 'panier', ep.startswith('caisse') or ep.startswith('commande') or ep.startswith('vente') or ep.startswith('facture') or ep.startswith('client')) %}
+{% endcall %}{% endif %}
+{% if droits.clients_voir or droits.commandes_voir or droits.ventes_voir or droits.ventes_saisir or droits.factures_voir or droits.factures_vente_voir or droits.bordereaux_voir %}
+{% call groupe('Vente', 'panier', ep.startswith('encaissement') or ep.startswith('bordereau') or ep.startswith('caisse') or ep.startswith('commande') or ep.startswith('vente') or ep.startswith('facture') or ep.startswith('client')) %}
 {% if droits.ventes_saisir %}{{ lien(url_for('caisse'), ep.startswith('caisse'), 'panier', 'Caisse') }}{% endif %}
 {% if droits.commandes_voir %}{{ lien(url_for('commandes'), ep.startswith('commande'), 'recu', 'Commandes') }}{% endif %}
-{% if droits.ventes_voir %}{{ lien(url_for('ventes'), ep.startswith('vente'), 'billets', 'Ventes') }}{% endif %}
+{% if droits.ventes_voir %}{{ lien(url_for('ventes'), ep.startswith('vente') and ep != 'ventes_inventaire', 'billets', 'Ventes') }}{% endif %}
+{% if droits.factures_vente_voir and not droits.ventes_voir %}{{ lien(url_for('encaissement_factures'), ep.startswith('encaissement') or ep == 'vente_facture', 'recu', 'Factures de vente') }}{% endif %}
+{% if droits.ventes_inventaire_voir %}{{ lien(url_for('ventes_inventaire'), ep == 'ventes_inventaire', 'inventaire', 'Inventaire des ventes') }}{% endif %}
+{% if droits.bordereaux_voir %}{{ lien(url_for('bordereaux'), ep.startswith('bordereau'), 'billets', 'Bordereaux de versement') }}{% endif %}
 {% if droits.factures_voir %}{{ lien(url_for('factures'), ep.startswith('facture'), 'fichier', 'Factures') }}{% endif %}
 {% if droits.clients_voir %}{{ lien(url_for('clients'), ep.startswith('client'), 'utilisateurs', 'Clients') }}{% endif %}
 {% endcall %}{% endif %}
@@ -5206,7 +5625,7 @@ html[data-theme=sombre] .theme-btn,html[data-theme=sombre] .flash .fermer,html[d
 <button type="button" class="burger" aria-label="Ouvrir le menu" aria-controls="menu" aria-expanded="false"
 onclick="var o=document.getElementById('entete').classList.toggle('ouvert');this.setAttribute('aria-expanded',o)">{{ ic('menu') }}</button>
 </div></div></header>{% else %}<button type="button" class="icone-btn theme-btn login-theme" onclick="basculerTheme()" title="Mode clair / sombre" aria-label="Basculer le mode clair ou sombre"><span class="clair-ico">{{ ic('lune') }}</span><span class="sombre-ico">{{ ic('soleil') }}</span></button>{% endif %}
-<main style="{{ style_page }}">{% with msgs = get_flashed_messages(with_categories=true) %}{% if msgs %}<div class="flashes no-print" role="status">{% for cat, m in msgs %}
+<main style="{{ style_page }}">{% if session.user and request.endpoint not in ('index', 'mot_de_passe') and (droits.stock_consulter or request.endpoint != 'encaissement_factures') %}<a class="btn-retour no-print" id="btn-retour" href="{{ url_for('index') }}" title="Revenir à la page précédente">{{ ic('gauche') }} Retour</a>{% endif %}{% with msgs = get_flashed_messages(with_categories=true) %}{% if msgs %}<div class="flashes no-print" role="status">{% for cat, m in msgs %}
 <div class="flash {{ cat }}"><span>{{ m }}</span><button type="button" class="fermer" aria-label="Fermer" onclick="this.parentNode.remove()">×</button></div>{% endfor %}</div>{% endif %}{% endwith %}
 {% block content %}{% endblock %}</main>
 <footer class="pied">UPVac · ISRA — Gestion de stock des vaccins · © {{ annee }}</footer>
@@ -5250,6 +5669,11 @@ onclick="var o=document.getElementById('entete').classList.toggle('ouvert');this
     if(!e.target.closest('.nav-principale')){fermerTout(null);}
     document.querySelectorAll('details.profil[open]').forEach(function(d){if(!d.contains(e.target)){d.removeAttribute('open');}});
   });
+  // bouton Retour : page précédente de la plateforme, sinon accueil
+  var retour=document.getElementById('btn-retour');
+  if(retour){retour.addEventListener('click',function(e){
+    if(history.length>1&&document.referrer.indexOf(location.origin+'/')===0&&document.referrer.indexOf('/login')<0){e.preventDefault();history.back();}
+  });}
   window.basculerTheme=function(){
     var h=document.documentElement, s=h.getAttribute('data-theme')==='sombre'?'clair':'sombre';
     h.setAttribute('data-theme',s); try{localStorage.setItem('upvac_theme',s);}catch(e){}
@@ -5604,7 +6028,9 @@ VENTES = """{% extends 'base.html' %}{% block content %}
 <div class="onglets">
 <a href="{{ url_for('ventes') }}" class="{{ 'actif' if not flt.mode and not statut }}">Toutes</a>
 <a href="{{ url_for('ventes', mode='comptant') }}" class="{{ 'actif' if flt.mode == 'comptant' }}">Vente au comptant</a>
+<a href="{{ url_for('ventes', mode='etranger') }}" class="{{ 'actif' if flt.mode == 'etranger' }}">Vente à l'étranger</a>
 <a href="{{ url_for('ventes', mode='terme') }}" class="{{ 'actif' if flt.mode == 'terme' and not statut }}">Vente à terme</a>
+<a href="{{ url_for('ventes', statut='a_valider') }}" class="{{ 'actif' if statut == 'a_valider' }}">À valider</a>
 <a href="{{ url_for('ventes', mode='terme', statut='impayees') }}" class="{{ 'actif' if statut == 'impayees' }}">À encaisser</a></div>
 <form class="filtres" method="get" action="{{ url_for('ventes') }}">
 <input class="grand" name="q" value="{{ flt.q }}" placeholder="Client, vendeur ou n° de vente…">
@@ -5622,17 +6048,19 @@ VENTES = """{% extends 'base.html' %}{% block content %}
 <td>{{ v.qte }}</td><td>{{ '%.0f'|format(v.total) }}</td>
 <td>{% if v.etat %}{% set cl = {'payée':'conforme','soldée':'conforme','partielle':'quarantaine','à régler':'quarantaine','en retard':'périmé'}[v.etat] %}<span class="badge b-{{ cl }}">{{ v.etat }}</span>{% if v.solde %}<br><small>reste {{ '%.0f'|format(v.solde) }}{% if v.echeance %} · éch. {{ v.echeance|date_fr }}{% endif %}</small>{% endif %}{% endif %}</td>
 <td>{{ v.username }}</td>
-<td><a href="{{ url_for('vente_facture', vente_id=v.id) }}">{{ ic('recu') }} Facture</a> · <a href="{{ url_for('vente_bon', vente_id=v.id) }}">{{ ic('imprimante') }} Bon</a></td></tr>
+<td>{% if v.definitive %}<a href="{{ url_for('vente_facture', vente_id=v.id) }}">{{ ic('recu') }} Facture</a> · <a href="{{ url_for('vente_bon', vente_id=v.id) }}">{{ ic('imprimante') }} Bon de sortie</a>{% else %}<span class="badge b-quarantaine">à valider</span> <a href="{{ url_for('vente_detail', vente_id=v.id) }}">Ouvrir</a>{% endif %}</td></tr>
 {% else %}<tr><td colspan="9">Aucune vente ne correspond à la recherche.</td></tr>{% endfor %}</table>{% endblock %}"""
 
 CAISSE = r"""{% extends 'base.html' %}{% block content %}
-<h1>Caisse</h1>
+<h1>{% if modif %}Modifier la vente n°{{ modif.numero }}{% else %}Caisse{% endif %}</h1>
 <datalist id="liste-vaccins">{% for v in catalogue %}<option value="{{ v.nom }}">{% endfor %}</datalist>
 <datalist id="liste-clients">{% for c in clients %}<option value="{{ c.nom }}" data-adresse="{{ c.adresse or '' }}" data-tel="{{ c.telephone or '' }}">{% endfor %}</datalist>
 <div class="onglets">
-<a href="{{ url_for('caisse', mode='comptant') }}" class="{{ 'actif' if mode == 'comptant' }}">Vente au comptant</a>
-<a href="{{ url_for('caisse', mode='terme') }}" class="{{ 'actif' if mode == 'terme' }}">Vente à terme</a></div>
+{% for m in MODES_CAISSE %}<a href="{{ url_for('vente_modifier', vente_id=modif.v.id, mode=m) if modif else url_for('caisse', mode=m) }}" class="{{ 'actif' if mode == m }}">{{ MODES_VENTE[m] }}</a>
+{% endfor %}</div>
+{% if modif %}<p class="compte">Corrigez la vente puis enregistrez : elle garde son numéro et sa date, et le stock est recalculé. Tant que vous n'enregistrez pas, rien ne change.</p>{% endif %}
 <p class="compte">{% if mode == 'comptant' %}Vente au comptant : tapez le nom du vaccin et la quantité, le prix unitaire et le montant total s'affichent tout seuls. Le client paie tout de suite, la vente est soldée et le stock diminue immédiatement. Le nom du client est facultatif.
+{% elif mode == 'etranger' %}Vente à l'étranger : indiquez le client et le pays de destination. Le client paie tout de suite, en {{ devise }}, et le stock diminue immédiatement.
 {% else %}Vente à terme : le client emporte les vaccins et paie plus tard. Le stock diminue immédiatement ; les versements se suivent ensuite dans la fiche de la vente.{% endif %}</p>
 {% macro ligne(l) %}<tr class="ligne-cmd">
 <td><input name="ligne_vaccin" class="l-nom" list="liste-vaccins" autocomplete="off" placeholder="Nom du vaccin" value="{{ l.nom|default('') }}"><div class="indice l-info"></div></td>
@@ -5641,12 +6069,14 @@ CAISSE = r"""{% extends 'base.html' %}{% block content %}
 <td class="num l-montant">0</td>
 <td><button type="button" class="petit danger l-suppr" title="Retirer la ligne">{{ ic('croix') }}</button></td></tr>{% endmacro %}
 <form method="post" class="bloc-cmd" id="principal">
-<input type="hidden" name="mode" value="{{ mode }}">
+<input type="hidden" name="mode" value="{{ mode }}"><input type="hidden" name="jeton" value="{{ jeton }}">
 <fieldset><legend>Client{% if mode == 'comptant' %} (facultatif){% endif %}</legend>
 <div class="grille">
-<label>Nom du client<input name="client_nom" list="liste-clients" maxlength="120" autocomplete="off" {% if mode == 'terme' %}required{% endif %} value="{{ saisie.client_nom if saisie else '' }}" placeholder="{{ 'Nom du client' if mode == 'terme' else 'Client comptoir' }}"></label>
+<label>Nom du client<input name="client_nom" list="liste-clients" maxlength="120" autocomplete="off" {% if mode != 'comptant' %}required{% endif %} value="{{ saisie.client_nom if saisie else '' }}" placeholder="{{ 'Client comptoir' if mode == 'comptant' else 'Nom du client' }}"></label>
+{% if mode == 'etranger' %}<label>Pays de destination<input name="pays" required maxlength="80" list="liste-pays" autocomplete="off" value="{{ saisie.pays if saisie else '' }}" placeholder="Ex. Mauritanie"></label>
+<datalist id="liste-pays">{% for p in ('Mauritanie', 'Mali', 'Gambie', 'Guinée Conakry', 'Guinée-Bissau', "Côte d'Ivoire", 'Burkina Faso', 'Niger') %}<option value="{{ p }}">{% endfor %}</datalist>{% endif %}
 <label>Adresse<input name="client_adresse" maxlength="200" value="{{ saisie.client_adresse if saisie else '' }}"></label>
-{% if mode == 'terme' %}<label>Téléphone<input name="client_tel" maxlength="40" value="{{ saisie.client_tel if saisie else '' }}"></label>{% endif %}
+{% if mode != 'comptant' %}<label>Téléphone<input name="client_tel" maxlength="40" value="{{ saisie.client_tel if saisie else '' }}"></label>{% endif %}
 <script>
 (function(){
   /* client connu : son adresse (et son téléphone) se remplissent tout seuls */
@@ -5672,14 +6102,15 @@ CAISSE = r"""{% extends 'base.html' %}{% block content %}
 <tbody id="lignes-cmd">{% if saisie and saisie.lignes %}{% for l in saisie.lignes %}{{ ligne(l) }}{% endfor %}{% else %}{{ ligne({}) }}{% endif %}</tbody></table>
 <p><button type="button" id="ajout-ligne" class="petit">+ Ajouter un vaccin</button>
 &nbsp;&nbsp;<span class="total-gros">Total : <span id="total-cmd">0</span> {{ devise }}</span></p></fieldset>
-<fieldset><legend>{{ 'Paiement' if mode == 'comptant' else 'Conditions de paiement' }}</legend><div class="grille">
-{% if mode == 'comptant' %}<label>Mode de paiement<select name="mode_paiement">{% for m in MODES_PAIEMENT %}<option {% if saisie and saisie.mode_paiement == m %}selected{% endif %}>{{ m }}</option>{% endfor %}</select></label>
+<fieldset><legend>{{ 'Conditions de paiement' if mode == 'terme' else 'Paiement' }}</legend><div class="grille">
+{% if mode != 'terme' %}<label>Mode de paiement<select name="mode_paiement">{% for m in MODES_PAIEMENT %}<option {% if saisie and saisie.mode_paiement == m %}selected{% endif %}>{{ m }}</option>{% endfor %}</select></label>
 {% else %}<label>Échéance (date limite de paiement)<input type="date" name="echeance" required value="{{ saisie.echeance if saisie and saisie.echeance else echeance_defaut }}"></label>
 <label>Acompte versé maintenant (facultatif)<input name="acompte" type="text" inputmode="decimal" value="{{ saisie.acompte if saisie else '' }}"></label>
 <label>Mode de paiement de l'acompte<select name="mode_paiement">{% for m in MODES_PAIEMENT %}<option {% if saisie and saisie.mode_paiement == m %}selected{% endif %}>{{ m }}</option>{% endfor %}</select></label>{% endif %}
 </div></fieldset>
-<p><button>{{ 'Encaisser et valider la vente' if mode == 'comptant' else 'Valider la vente à terme' }}</button></p>
-<p><small>Le stock est décrémenté automatiquement selon la règle FEFO (lots conformes et non périmés, péremption la plus proche d'abord). Une facture imprimable est générée.</small></p>
+<p><button>{% if modif %}Enregistrer la correction{% elif mode == 'terme' %}Enregistrer la vente à terme{% else %}Encaisser et enregistrer la vente{% endif %}</button>
+{% if modif %}&nbsp; <a href="{{ url_for('vente_detail', vente_id=modif.v.id) }}">Annuler</a>{% endif %}</p>
+<p><small>Le stock est décrémenté automatiquement selon la règle FEFO (lots conformes et non périmés, péremption la plus proche d'abord). Après l'enregistrement, vous pouvez encore modifier la vente ; le bon de sortie et la facture sont générés quand elle devient définitive.</small></p>
 </form>
 <template id="modele-ligne">{{ ligne({}) }}</template>
 <script>
@@ -5739,23 +6170,28 @@ CAISSE = r"""{% extends 'base.html' %}{% block content %}
 
 VENTE_DETAIL = r"""{% extends 'base.html' %}{% block content %}
 <h1>Vente n°{{ numero }} · {{ MODES_VENTE[v.mode] }}</h1>
-<p><a href="{{ url_for('ventes') }}">{{ ic('gauche') }} Retour aux ventes</a> · <a href="{{ url_for('vente_facture', vente_id=v.id) }}">{{ ic('recu') }} Facture imprimable</a> · <a href="{{ url_for('vente_bon', vente_id=v.id) }}">{{ ic('imprimante') }} Bon de vente (avec lots)</a></p>
+<p><a href="{{ url_for('ventes') }}">{{ ic('gauche') }} Toutes les ventes</a>{% if v.definitive %} · <a href="{{ url_for('vente_facture', vente_id=v.id) }}">{{ ic('recu') }} Facture imprimable</a> · <a href="{{ url_for('vente_bon', vente_id=v.id) }}">{{ ic('imprimante') }} Bon de sortie (avec lots)</a>{% endif %}</p>
+{% if not v.definitive %}<div class="panneau a-valider"><h2>{{ ic('alerte') }} Vente à valider</h2>
+<p>Vérifiez le client, les vaccins, les quantités et les montants. Si tout est juste, rendez la vente définitive : le bon de sortie est généré et la vente n'est plus modifiable. S'il y a une erreur, modifiez-la.</p>
+{% if droits.ventes_saisir %}<div class="panneau-actions">
+<form method="post" action="{{ url_for('vente_definitive', vente_id=v.id) }}" onsubmit="return confirm('Rendre cette vente définitive ? Elle ne pourra plus être modifiée.')"><button>{{ ic('valide') }} Vente définitive</button></form>
+<a class="btn secondaire" href="{{ url_for('vente_modifier', vente_id=v.id) }}">{{ ic('crayon') }} Modifier</a></div>{% endif %}</div>{% endif %}
 <div class="cartes">
 <div class="carte c-bleu"><span class="ico">{{ ic('recu') }}</span><div><b>{{ total|nombre }}</b><small>Total ({{ devise }})</small></div></div>
 {% if v.mode == 'terme' %}<div class="carte c-vert"><span class="ico">{{ ic('billets') }}</span><div><b>{{ paye|nombre }}</b><small>Déjà payé</small></div></div>
 <div class="carte {{ 'c-rouge' if etat == 'en retard' else 'c-orange' if solde else 'c-vert' }}"><span class="ico">{{ ic('sablier') }}</span><div><b>{{ solde|nombre }}</b><small>Reste à payer · {{ etat }}{% if v.echeance %} · échéance {{ v.echeance|date_fr }}{% endif %}</small></div></div>
 {% else %}<div class="carte c-vert"><span class="ico">{{ ic('valide') }}</span><div><b>{{ etat or '—' }}</b><small>Paiement</small></div></div>{% endif %}
 </div>
-<p>Client : <b>{{ v.client }}</b>{% if adresse %} · {{ adresse }}{% endif %}{% if v.client_tel %} · Tél : {{ v.client_tel }}{% endif %}<br>
+<p>Client : <b>{{ v.client }}</b>{% if adresse %} · {{ adresse }}{% endif %}{% if v.pays %} · Pays : <b>{{ v.pays }}</b>{% endif %}{% if v.client_tel %} · Tél : {{ v.client_tel }}{% endif %}<br>
 Date : {{ v.date|replace('T', ' ') }} · Vendeur : {{ v.username }}</p>
 <h2>Vaccins vendus</h2>
 <table><tr><th>Vaccin</th><th>N° lot</th><th>Péremption</th><th>Quantité</th><th>Prix unitaire</th><th>Montant</th></tr>
 {% for l in lignes %}<tr><td>{{ l.vaccin }}</td><td>{{ l.numero_lot }}</td><td>{{ l.date_peremption|date_fr }}</td><td>{{ l.quantite }}</td><td>{{ l.prix_unitaire|nombre }}</td><td>{{ l.montant|nombre }}</td></tr>{% endfor %}</table>
-{% if v.mode in ('terme', 'comptant') %}<h2>Paiements</h2>
+{% if v.mode != 'commande' %}<h2>Paiements</h2>
 <table><tr><th>Date</th><th>Montant</th><th>Mode</th><th>Encaissé par</th></tr>
 {% for p in paiements %}<tr><td>{{ p.date|replace('T', ' ') }}</td><td>{{ p.montant|nombre }} {{ devise }}</td><td>{{ p.mode or '' }}</td><td>{{ p.username or '' }}</td></tr>
 {% else %}<tr><td colspan="4">Aucun paiement enregistré.</td></tr>{% endfor %}</table>
-{% if v.mode == 'terme' and solde and droits.paiements_saisir %}<h2>Enregistrer un versement</h2>
+{% if v.mode == 'terme' and solde and v.definitive and droits.paiements_saisir %}<h2>Enregistrer un versement</h2>
 <form class="card" method="post" action="{{ url_for('vente_paiement', vente_id=v.id) }}">
 <label>Montant ({{ devise }})<input name="montant" type="text" inputmode="decimal" required placeholder="Max. {{ solde|nombre }}"></label>
 <label>Mode de paiement<select name="mode_paiement">{% for m in MODES_PAIEMENT %}<option>{{ m }}</option>{% endfor %}</select></label>
@@ -5765,7 +6201,7 @@ Date : {{ v.date|replace('T', ' ') }} · Vendeur : {{ v.username }}</p>
 FACTURE_VENTE = r"""{% extends 'base.html' %}{% block content %}
 <div class="no-print actions-bon">
 <button onclick="window.print()">{{ ic('imprimante') }} Imprimer la facture</button>
-<a href="{{ url_for('vente_detail', vente_id=v.id) }}">{{ ic('gauche') }} Détail de la vente</a> · <a href="{{ url_for('ventes') }}">Toutes les ventes</a>
+{% if droits.ventes_voir %}<a href="{{ url_for('vente_detail', vente_id=v.id) }}">{{ ic('gauche') }} Détail de la vente</a> · <a href="{{ url_for('ventes') }}">Toutes les ventes</a>{% else %}<a href="{{ url_for('encaissement_factures') }}">{{ ic('gauche') }} Toutes les factures</a>{% endif %}
 <small>Astuce : choisissez « Enregistrer au format PDF » dans la fenêtre d'impression pour l'envoyer au client.</small>
 </div>
 <div class="fact">
@@ -5775,7 +6211,7 @@ FACTURE_VENTE = r"""{% extends 'base.html' %}{% block content %}
 <div class="fact-cadre">
 <div>Date : <span class="ecrit">{{ date_vente }}</span></div>
 <div>Client : <span class="ecrit">{{ v.client }}</span></div>
-<div>Adresse : <span class="ecrit">{{ adresse }}</span></div>
+<div>Adresse : <span class="ecrit">{{ adresse }}{% if v.pays %}{% if adresse and adresse != v.pays %} — {% endif %}{% if adresse != v.pays %}{{ v.pays }}{% endif %}{% endif %}</span></div>
 <div class="fact-ligne"><span class="fact-badge">FACTURE</span><span>N° <b>{{ numero }}</b></span></div>
 </div></div>
 <table class="fact-table">
@@ -5785,10 +6221,134 @@ FACTURE_VENTE = r"""{% extends 'base.html' %}{% block content %}
 <tfoot><tr><td colspan="3" class="num">TOTAL ({{ devise }})</td><td class="num">{{ total|nombre }}</td></tr></tfoot>
 </table>
 <p class="fact-lettres"><b>Arrêté la présente à la somme de</b> <span class="ecrit">{{ lettres }} francs CFA</span></p>
-<p class="fact-paiement">{{ MODES_VENTE[v.mode] }}{% if v.mode == 'comptant' %} · payée{% elif v.mode == 'terme' %} · échéance {{ v.echeance|date_fr }}{% if paye %} · acompte versé : {{ paye|nombre }} {{ devise }}{% endif %} · reste à payer : {{ solde|nombre }} {{ devise }}{% endif %}</p>
+<p class="fact-paiement">{{ MODES_VENTE[v.mode] }}{% if v.mode in ('comptant', 'etranger') %} · payée{% elif v.mode == 'terme' %} · échéance {{ v.echeance|date_fr }}{% if paye %} · acompte versé : {{ paye|nombre }} {{ devise }}{% endif %} · reste à payer : {{ solde|nombre }} {{ devise }}{% endif %}</p>
 <div class="fact-sign"><span>Le Chef de l'Unité P.O</span><span>Le Chef du Service Administratif</span></div>
 <div class="fact-pied">{{ societe.nom|upper }} — PRODUCTION DE VACCINS, {{ societe.adresse }} · Tél : {{ societe.tel }}<br>Facture éditée le {{ imprime_le }} par {{ session.user.code or session.user.username }}</div>
 </div>
+{% endblock %}"""
+
+VENTES_INVENTAIRE = """{% extends 'base.html' %}{% block content %}
+<h1>Inventaire des ventes</h1>
+<form class="filtres no-print" method="get">
+<label>Du<input type="date" name="du" value="{{ flt.du }}"></label>
+<label>Au<input type="date" name="au" value="{{ flt.au }}"></label>
+<select name="mode"><option value="">Tous les modes</option>{% for k, lib in MODES_VENTE.items() %}<option value="{{ k }}" {% if flt.mode == k %}selected{% endif %}>{{ lib }}</option>{% endfor %}</select>
+<button>Afficher</button><a class="lien-reset" href="{{ url_for('ventes_inventaire') }}">Mois en cours</a></form>
+<p class="compte">Ventes définitives{% if flt.du %} du {{ flt.du|date_fr }}{% endif %}{% if flt.au %} au {{ flt.au|date_fr }}{% endif %}{% if flt.mode %} · {{ MODES_VENTE[flt.mode] }}{% endif %}
+<span class="no-print">&nbsp;<a class="btn-export" href="{{ url_for('export_ventes_inventaire', du=flt.du, au=flt.au, mode=flt.mode) }}">{{ ic('telecharger') }} Exporter en Excel</a>
+<button type="button" class="petit" onclick="window.print()">{{ ic('imprimante') }} Imprimer</button></span></p>
+{% if a_valider %}<div class="flash warning"><span>{{ a_valider }} vente(s) à valider, toutes dates confondues : elles ne sont pas comptées ici.</span></div>{% endif %}
+<div class="cartes">
+<div class="carte c-vert"><span class="ico">{{ ic('seringue') }}</span><div><b>{{ doses|nombre }}</b><small>Doses vendues</small></div></div>
+<div class="carte c-bleu"><span class="ico">{{ ic('billets') }}</span><div><b>{{ montant|nombre }}</b><small>Montant ({{ devise }})</small></div></div>
+{% for t, x in types.items() %}<div class="carte c-vert"><span class="ico">{{ ic('fiole') }}</span><div><b>{{ x.doses|nombre }}</b><small>Doses · type {{ t }} · {{ x.montant|nombre }} {{ devise }}</small></div></div>{% endfor %}
+</div>
+<table><tr><th>Vaccin</th><th>Type de vaccin</th><th class="num">Nombre de doses</th><th class="num">Montant ({{ devise }})</th></tr>
+{% for l in lignes %}<tr><td><b>{{ l.vaccin }}</b></td><td>{{ l.type }}</td><td class="num">{{ l.doses|nombre }}</td><td class="num">{{ l.montant|nombre }}</td></tr>
+{% else %}<tr><td colspan="4">Aucune vente définitive sur cette période.</td></tr>{% endfor %}
+{% if lignes %}<tr><td colspan="2"><b>TOTAL</b></td><td class="num"><b>{{ doses|nombre }}</b></td><td class="num"><b>{{ montant|nombre }}</b></td></tr>{% endif %}</table>
+{% endblock %}"""
+
+ENCAISSEMENT_FACTURES = """{% extends 'base.html' %}{% block content %}
+<h1>Factures de vente</h1>
+{% if droits.bordereaux_saisir %}<p><a class="btn" href="{{ url_for('bordereau_nouveau') }}">{{ ic('billets') }} Établir un bordereau de versement</a></p>{% endif %}
+<form class="filtres" method="get">
+<input class="grand" name="q" value="{{ q }}" placeholder="Client, vendeuse ou n° de facture…">
+<label>Du<input type="date" name="du" value="{{ du }}"></label>
+<label>Au<input type="date" name="au" value="{{ au }}"></label>
+<button>Filtrer</button><a class="lien-reset" href="{{ url_for('encaissement_factures') }}">Mois en cours</a></form>
+<p class="compte">{{ ventes|length }} facture(s) · total {{ total|nombre }} {{ devise }} · encaissé mais pas encore sur un bordereau : <b>{{ a_verser|nombre }} {{ devise }}</b></p>
+<table><tr><th>N° facture</th><th>Date</th><th>Client</th><th>Vendeuse</th><th>Mode</th><th class="num">Total</th><th class="num">Encaissé</th><th class="num">À verser</th><th>Facture</th></tr>
+{% for v in ventes %}<tr><td>{{ '%07d'|format(v.id) }}</td><td>{{ v.date|date_fr }}</td><td>{{ v.client }}</td><td>{{ v.username }}</td>
+<td>{{ MODES_VENTE[v.mode] }}<br><small>{{ v.etat }}</small></td><td class="num">{{ v.total|nombre }}</td><td class="num">{{ v.paye|nombre }}</td><td class="num">{{ v.a_verser|nombre }}</td>
+<td><a href="{{ url_for('vente_facture', vente_id=v.id) }}">{{ ic('recu') }} Voir</a></td></tr>
+{% else %}<tr><td colspan="9">Aucune facture sur cette période.</td></tr>{% endfor %}</table>
+{% endblock %}"""
+
+BORDEREAUX = """{% extends 'base.html' %}{% block content %}
+<h1>Bordereaux de versement</h1>
+<div class="cartes">
+<div class="carte {{ 'c-orange' if attente else 'c-vert' }}"><span class="ico">{{ ic('billets') }}</span><div><b>{{ attente|nombre }}</b><small>{{ devise }} à verser · {{ nb_attente }} encaissement(s)</small></div></div></div>
+{% if droits.bordereaux_saisir %}<p><a class="btn" href="{{ url_for('bordereau_nouveau') }}">{{ ic('plus') }} Nouveau bordereau</a></p>{% endif %}
+<table><tr><th>N°</th><th>Date</th><th>Versement de</th><th class="num">Encaissements</th><th class="num">Total ({{ devise }})</th><th>Établi par</th><th>État</th><th></th></tr>
+{% for b in bordereaux %}<tr><td>{{ '%07d'|format(b.numero) }}</td><td>{{ b.date|date_fr }}</td><td>{{ b.versement_de }}</td><td class="num">{{ b.nb }}</td><td class="num">{{ b.total|nombre }}</td><td>{{ b.par }}</td>
+<td>{% if b.annule %}<span class="badge b-périmé">Annulé</span>{% else %}<span class="badge b-conforme">Établi</span>{% endif %}</td>
+<td><a href="{{ url_for('bordereau_detail', bid=b.id) }}">{{ ic('imprimante') }} Ouvrir</a></td></tr>
+{% else %}<tr><td colspan="8">Aucun bordereau pour le moment.</td></tr>{% endfor %}</table>
+{% endblock %}"""
+
+BORDEREAU_NOUVEAU = """{% extends 'base.html' %}{% block content %}
+<h1>Nouveau bordereau de versement</h1>
+{% if not paiements %}<p class="compte">Aucun encaissement à verser : tous figurent déjà sur un bordereau.</p>
+<p><a href="{{ url_for('bordereaux') }}">Voir les bordereaux</a></p>{% else %}
+<p class="compte">Cochez les encaissements à verser. Chacun ne peut figurer que sur un seul bordereau.</p>
+<form method="post" class="bloc-cmd" id="form-bdv">
+<fieldset><legend>Versement</legend><div class="grille">
+<label>Versement de M. / Mme<input name="versement_de" required maxlength="120" value="{{ saisie.versement_de or '' }}" placeholder="Nom de la personne qui verse"></label>
+<label>N° 33/ (facultatif)<input name="numero_ordre" maxlength="30" value="{{ saisie.numero_ordre or '' }}"></label>
+<label>Réf J O Trésorerie (facultatif)<input name="ref_tresorerie" maxlength="200" value="{{ saisie.ref_tresorerie or '' }}"></label>
+<label>Références du chèque (s'il y en a un)<input name="cheque_ref" maxlength="120" value="{{ saisie.cheque_ref or '' }}"></label>
+</div></fieldset>
+<fieldset><legend>Encaissements à verser</legend>
+<table><tr><th><input type="checkbox" id="tout" aria-label="Tout cocher"></th><th>Encaissé le</th><th>Facture</th><th>Client</th><th>Vendeuse</th><th>Paiement</th><th class="num">Montant</th><th>Imputation (facultatif)</th></tr>
+{% for p in paiements %}{% set pid = p.id|string %}<tr><td><input type="checkbox" name="paiement" value="{{ p.id }}" data-montant="{{ p.montant }}" aria-label="Facture {{ '%07d'|format(p.vente_id) }}" {% if choisis and pid in choisis %}checked{% endif %}></td>
+<td>{{ p.date|date_fr }}</td><td><a href="{{ url_for('vente_facture', vente_id=p.vente_id) }}" target="_blank">{{ '%07d'|format(p.vente_id) }}</a></td><td>{{ p.client }}</td><td>{{ p.username }}</td><td>{{ p.mode or 'espèces' }}</td><td class="num">{{ p.montant|nombre }}</td>
+<td><input name="imputation_{{ p.id }}" maxlength="80" value="{{ saisie['imputation_' ~ pid] or '' }}"></td></tr>{% endfor %}</table>
+<p><span class="total-gros">Total : <span id="total-bdv">0</span> {{ devise }}</span></p></fieldset>
+<p><button>{{ ic('billets') }} Établir le bordereau</button></p></form>
+<script>
+(function(){
+  var cases=[].slice.call(document.querySelectorAll('#form-bdv input[name=paiement]')), tout=document.getElementById('tout');
+  function total(){
+    var t=0, n=0; cases.forEach(function(c){if(c.checked){t+=parseFloat(c.dataset.montant);n++;}});
+    document.getElementById('total-bdv').textContent=t.toLocaleString('fr-FR'); tout.checked=n===cases.length;
+  }
+  tout.addEventListener('change',function(){cases.forEach(function(c){c.checked=tout.checked;});total();});
+  cases.forEach(function(c){c.addEventListener('change',total);});
+  total();
+})();
+</script>{% endif %}
+{% endblock %}"""
+
+BORDEREAU = """{% extends 'base.html' %}{% block content %}
+<div class="no-print actions-bon">
+{% if not b.annule %}<button onclick="window.print()">{{ ic('imprimante') }} Imprimer le bordereau</button>{% endif %}
+<a href="{{ url_for('bordereaux') }}">Tous les bordereaux</a>
+{% if b.annule %}<span class="badge b-périmé">Annulé : {{ b.motif_annulation }}</span>
+{% elif droits.bordereaux_annuler %}<form method="post" class="en-ligne" action="{{ url_for('bordereau_annuler', bid=b.id) }}" onsubmit="return confirm('Annuler ce bordereau ?')">
+<input name="motif" required maxlength="200" placeholder="Motif de l'annulation"> <button class="petit danger">Annuler ce bordereau</button></form>{% endif %}
+</div>
+<div class="bon bdv">
+{% if b.annule %}<div class="bdv-annule">ANNULÉ</div>{% endif %}
+<div class="bdv-tete">
+<div class="bdv-org"><img src="{{ url_for('static', filename='logo.png') }}" alt="ISRA">
+<div>REPUBLIQUE DU SENEGAL<br><b>MINISTERE<br>DE L'AGRICULTURE<br>ET DE L'EQUIPEMENT RURAL</b><br><b>Institut Sénégalais<br>de Recherches Agricoles</b><br><b class="bdv-isra">I.S.R.A</b></div></div>
+<div class="bdv-ref">
+<div class="bdv-champ"><span>N° 33/</span><i>{{ b.numero_ordre or '' }}</i></div>
+<div class="bdv-champ"><span>Exercice</span><i>{{ b.date[:4] }}</i></div>
+<div><b>Réf J O TRESORERIE</b></div>
+<div class="bdv-champ"><i>{{ b.ref_tresorerie or '' }}</i></div><div class="bdv-champ"><i></i></div>
+<small>(Mise à jour obligatoire sur souche au comptable)</small></div>
+</div>
+<div class="bdv-centre">CENTRE PRODUCTION VACCINS</div>
+<div class="bdv-titre">BORDEREAU DE VERSEMENT <span>N° {{ '%07d'|format(b.numero) }}</span></div>
+<div class="bdv-champ"><span>Versement de M.</span><i>{{ b.versement_de }}</i></div>
+<table class="bdv-table">
+<thead><tr><th>Nature du Versement<br>remboursement - paiement (1)</th><th>Montant</th><th>Imputations</th></tr></thead>
+<tbody>{% for l in lignes %}<tr><td>{{ l.nature }}</td><td class="num">{{ l.montant|nombre }}</td><td>{{ l.imputation or '' }}</td></tr>{% endfor %}
+{% for _ in range(vides) %}<tr><td>&nbsp;</td><td></td><td></td></tr>{% endfor %}
+<tr class="bdv-total"><td>Arrêté à la somme de <i>{{ lettres }} francs CFA</i></td><td class="num"><b>{{ b.total|nombre }}</b></td><td></td></tr></tbody>
+</table>
+<p class="bdv-note">(1) Pour les paiements, mentionner en détail les références et montant des factures</p>
+<div class="bdv-bas">
+<div><div class="bdv-champ"><span>Etabli, le</span><i>{{ b.date|date_fr }}</i></div><div class="bdv-signature">Le Comptable Deniers</div></div>
+<div><div class="bdv-champ"><span>Reçu le</span><i></i></div>
+<div class="bdv-mode"><span class="bdv-case">{% if 'espèces' in modes %}X{% endif %}</span><b>EN ESPECES</b></div>
+<div class="bdv-mode bdv-champ"><span class="bdv-case">{% if 'chèque' in modes %}X{% endif %}</span><b>PAR CHEQUE</b><i>{{ b.cheque_ref or '' }}</i></div>
+{% if autres %}<div class="bdv-mode"><span class="bdv-case">X</span><b>{{ autres|join(', ')|upper }}</b></div>{% endif %}
+<div class="bdv-champ"><span>Transmis au Comptable le</span><i></i></div><div class="bdv-champ"><i></i></div>
+<div class="bdv-signature droite">LE CAISSIER</div></div>
+</div></div>
 {% endblock %}"""
 
 DONNEES_ESSAI = """{% extends 'base.html' %}{% block content %}
@@ -5916,7 +6476,7 @@ Le code (GS01, RV01…) remplace le nom sur les documents imprimés.</small></p>
 VENTE_BON = """{% extends 'base.html' %}{% block content %}
 <div class="no-print actions-bon">
 <button onclick="window.print()">{{ ic('imprimante') }} Imprimer le bon</button>
-<a href="{{ url_for('ventes') }}">{{ ic('gauche') }} Retour aux ventes</a>
+<a href="{{ url_for('vente_facture', vente_id=v.id) }}">{{ ic('recu') }} Facture</a> · <a href="{{ url_for('ventes') }}">Toutes les ventes</a>{% if droits.ventes_saisir %} · <a href="{{ url_for('caisse') }}">{{ ic('panier') }} Nouvelle vente</a>{% endif %}
 <small>Astuce : dans la fenêtre d'impression, choisissez « Enregistrer au format PDF » pour l'envoyer au client.</small>
 </div>
 <div class="bon">
@@ -5927,11 +6487,11 @@ VENTE_BON = """{% extends 'base.html' %}{% block content %}
 {% if societe.adresse %}<br>{{ societe.adresse }}{% endif %}
 {% if societe.tel %}<br>Tél : {{ societe.tel }}{% endif %}
 {% if societe.email %}<br>{{ societe.email }}{% endif %}</div>
-<div class="bon-titre"><h1>BON DE VENTE</h1><div class="num">N° {{ numero }}</div><div>Date : {{ date_vente }}</div></div>
+<div class="bon-titre"><h1>BON DE SORTIE</h1><div class="num">N° {{ numero }}</div><div>Date : {{ date_vente }}</div></div>
 </div>
 <div class="bon-infos">
 <div><h3>Client</h3><b>{{ v.client }}</b>{% if v.client_type %}<br>{{ v.client_type }}{% endif %}
-{% if v.client_tel %}<br>Tél : {{ v.client_tel }}{% endif %}</div>
+{% if v.pays %}<br>Pays de destination : {{ v.pays }}{% endif %}{% if v.client_tel %}<br>Tél : {{ v.client_tel }}{% endif %}</div>
 <div><h3>Vendeur</h3><b>{{ v.username }}</b><br>Vente enregistrée le {{ date_vente }}</div>
 </div>
 <table class="bon-table">
@@ -6249,7 +6809,7 @@ COMMANDE = """{% extends 'base.html' %}{% block content %}
 <ul class="docs">
 {% for f in factures %}<li>{{ ic('recu') }} Facture <a href="{{ url_for('facture_detail', fid=f.id) }}">{{ f.numero }}</a> <span class="badge b-{{ f.statut }}">{{ f.statut }}</span></li>{% endfor %}
 {% if livraison %}<li>{{ ic('colis') }} Bordereau de livraison <a href="{{ url_for('livraison_detail', liv_id=livraison.id) }}">{{ livraison.numero }}</a></li>
-{% if droits.ventes_voir %}<li>{{ ic('panier') }} <a href="{{ url_for('vente_bon', vente_id=livraison.vente_id) }}">Bon de vente n°{{ livraison.vente_id }}</a></li>{% endif %}{% endif %}
+{% if droits.ventes_voir %}<li>{{ ic('panier') }} <a href="{{ url_for('vente_bon', vente_id=livraison.vente_id) }}">Bon de sortie n°{{ livraison.vente_id }}</a></li>{% endif %}{% endif %}
 {% if not factures and not livraison %}<li>Aucun document pour l'instant : la facture est générée après le contrôle du responsable stock.</li>{% endif %}
 </ul>
 {% if droits.pj_commande_voir %}{% from 'pieces.html' import bloc_pieces %}
@@ -6439,7 +6999,9 @@ MON_COMPTE = """{% extends 'base.html' %}{% block content %}
 app.jinja_loader = DictLoader({
     "base.html": BASE, "login.html": LOGIN, "index.html": INDEX, "vaccins.html": VACCINS,
     "lots.html": LOTS, "lot.html": LOT, "mouvements.html": MOUVEMENTS, "clients.html": CLIENTS,
-    "donnees_essai.html": DONNEES_ESSAI, "ventes.html": VENTES, "caisse.html": CAISSE, "vente_detail.html": VENTE_DETAIL, "facture_vente.html": FACTURE_VENTE, "messages.html": MESSAGES,
+    "donnees_essai.html": DONNEES_ESSAI, "ventes_inventaire.html": VENTES_INVENTAIRE, "encaissement_factures.html": ENCAISSEMENT_FACTURES,
+    "bordereaux.html": BORDEREAUX, "bordereau_nouveau.html": BORDEREAU_NOUVEAU, "bordereau.html": BORDEREAU,
+    "ventes.html": VENTES, "caisse.html": CAISSE, "vente_detail.html": VENTE_DETAIL, "facture_vente.html": FACTURE_VENTE, "messages.html": MESSAGES,
     "mot_de_passe.html": MOTDEPASSE, "inventaires.html": INVENTAIRES, "inventaire.html": INVENTAIRE, "audit.html": AUDIT, "utilisateurs.html": UTILISATEURS, "vente_bon.html": VENTE_BON, "referentiels.html": REF_HUB, "email_parametres.html": EMAIL_PARAMETRES, "mon_compte.html": MON_COMPTE, "rapports.html": RAPPORTS, "pieces.html": PIECES, "commandes.html": COMMANDES, "factures.html": FACTURES, "facture.html": FACTURE, "livraison.html": LIVRAISON,
     "commande_form.html": COMMANDE_FORM, "commande.html": COMMANDE, "client_fiche.html": CLIENT_FICHE, "vaccin.html": VACCIN, "articles.html": ARTICLES, "article.html": ARTICLE,
     "ref_liste.html": REF_LISTE, "ref_edit.html": REF_EDIT,
