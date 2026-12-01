@@ -4366,7 +4366,7 @@ def vente_facture(vente_id):
     if not d["v"]["definitive"]:
         return vente_non_validee(vente_id)
     return render_template(
-        "facture_vente.html", lettres=nombre_en_lettres(d["total"]), vides=max(0, 14 - len(d["regroupees"])),
+        "facture_vente.html", lettres=nombre_en_lettres(d["total"]), vides=max(0, 10 - len(d["regroupees"])),
         date_vente=datetime.fromisoformat(d["v"]["date"]).strftime("%d/%m/%Y"), devise=DEVISE,
         imprime_le=datetime.now().strftime("%d/%m/%Y à %H:%M"), MODES_VENTE=MODES_VENTE,
         societe={"nom": ENTREPRISE_NOM, "adresse": ENTREPRISE_ADRESSE, "tel": ENTREPRISE_TEL}, **d)
@@ -5348,6 +5348,17 @@ input.recherche{width:100%;max-width:400px;margin:4px 0 12px;padding-left:12px}
 .bon-table tfoot td{font-weight:bold;background:#e4efdb;border-top:2px solid var(--vert)}
 .bon-sign{display:grid;grid-template-columns:1fr 1fr;gap:48px;margin-top:40px}
 .bon-sign>div{border-top:1px solid #333;padding-top:6px;text-align:center;font-size:13px;height:90px}
+.feuille-cadre{overflow-x:auto;padding:4px 0 18px}
+.feuille{box-sizing:content-box;width:281mm;height:192mm;margin:0 auto;padding:8mm;background:#fff;box-shadow:0 2px 18px rgba(0,0,0,.13);display:grid;grid-template-columns:1fr 1fr;gap:14mm;position:relative}
+.feuille::after{content:"";position:absolute;top:8mm;bottom:8mm;left:50%;border-left:1.5px dashed #999}
+.exemplaire{min-width:0}
+.feuille .exemplaire>.fact,.feuille .exemplaire>.bon{max-width:none;margin:0;padding:0;border-radius:0;box-shadow:none}
+.feuille.longue{display:block;width:182mm;height:auto}
+.feuille.longue::after{display:none}
+.feuille.longue .exemplaire+.exemplaire{margin-top:14mm;padding-top:14mm;border-top:1.5px dashed #999}
+.feuille .fact-sign{margin:12px 6px 44px}
+.feuille .bdv-signature{margin-top:40px}.feuille .bdv-signature.droite{margin-top:10px;min-height:48px}
+.feuille .bdv .bdv-total td{height:58px}
 .btn-retour{display:inline-flex;align-items:center;gap:6px;margin:0 0 12px;padding:6px 13px 6px 10px;border:1px solid var(--bord);border-radius:9px;background:var(--surface);color:var(--texte-2);font-size:13.5px;font-weight:600;text-decoration:none}
 .btn-retour:hover{border-color:var(--vert);color:var(--vert)}
 .btn-retour .ic{width:16px;height:16px}
@@ -5497,6 +5508,10 @@ table,.table-wrap{box-shadow:none!important}
 .fact{box-shadow:none;border-radius:0;padding:0;max-width:none}
 th,.bon-table tfoot td,.bon-entete,.fact-table th,.fact-badge{-webkit-print-color-adjust:exact;print-color-adjust:exact}
 .bon-table tr{break-inside:avoid}}
+@media print{.feuille-cadre{overflow:visible;padding:0}.feuille{padding:0;margin:0;box-shadow:none}.feuille::after{top:0;bottom:0}
+.feuille.longue{width:auto}
+.feuille.longue .exemplaire+.exemplaire{break-before:page;margin-top:0;padding-top:0;border-top:0}
+.feuille tr{break-inside:avoid}}
 @page{size:A4;margin:14mm}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
 /* ------------------------------------------------ En-têtes de page, titres, états vides */
@@ -6276,7 +6291,8 @@ FACTURE_VENTE = r"""{% extends 'base.html' %}{% block content %}
 {% if droits.ventes_voir %}<a href="{{ url_for('vente_detail', vente_id=v.id) }}">{{ ic('gauche') }} Détail de la vente</a> · <a href="{{ url_for('ventes') }}">Toutes les ventes</a>{% else %}<a href="{{ url_for('encaissement_factures') }}">{{ ic('gauche') }} Toutes les factures</a>{% endif %}
 <small>Astuce : choisissez « Enregistrer au format PDF » dans la fenêtre d'impression pour l'envoyer au client.</small>
 </div>
-<div class="fact">
+{% from 'deux_exemplaires.html' import deux_exemplaires %}
+{% set exemplaire %}<div class="fact">
 <img class="filigrane" src="{{ url_for('static', filename='fond.png') }}" alt="">
 <div class="fact-tete">
 <div class="fact-marque"><img src="{{ url_for('static', filename='logo.png') }}" alt="ISRA"><b>{{ societe.nom|upper }}</b><span>Service Commercial</span></div>
@@ -6296,7 +6312,8 @@ FACTURE_VENTE = r"""{% extends 'base.html' %}{% block content %}
 <p class="fact-paiement">{{ MODES_VENTE[v.mode] }}{% if v.mode in ('comptant', 'etranger') %} · payée{% elif v.mode == 'terme' %} · échéance {{ v.echeance|date_fr }}{% if paye %} · acompte versé : {{ paye|nombre }} {{ devise }}{% endif %} · reste à payer : {{ solde|nombre }} {{ devise }}{% endif %}</p>
 <div class="fact-sign"><span>Le Chef de l'Unité P.O</span><span>Le Chef du Service Administratif</span></div>
 <div class="fact-pied">{{ societe.nom|upper }} — PRODUCTION DE VACCINS, {{ societe.adresse }} · Tél : {{ societe.tel }}<br>Facture éditée le {{ imprime_le }} par {{ session.user.code or session.user.username }}</div>
-</div>
+</div>{% endset %}
+{{ deux_exemplaires(exemplaire) }}
 {% endblock %}"""
 
 VENTES_INVENTAIRE = """{% extends 'base.html' %}{% block content %}
@@ -6390,7 +6407,8 @@ BORDEREAU = """{% extends 'base.html' %}{% block content %}
 {% elif droits.bordereaux_annuler %}<form method="post" class="en-ligne" action="{{ url_for('bordereau_annuler', bid=b.id) }}" onsubmit="return confirm('Annuler ce bordereau ?')">
 <input name="motif" required maxlength="200" placeholder="Motif de l'annulation"> <button class="petit danger">Annuler ce bordereau</button></form>{% endif %}
 </div>
-<div class="bon bdv">
+{% from 'deux_exemplaires.html' import deux_exemplaires %}
+{% set exemplaire %}<div class="bon bdv">
 {% if b.annule %}<div class="bdv-annule">ANNULÉ</div>{% endif %}
 <div class="bdv-tete">
 <div class="bdv-org"><img src="{{ url_for('static', filename='logo.png') }}" alt="ISRA">
@@ -6420,7 +6438,8 @@ BORDEREAU = """{% extends 'base.html' %}{% block content %}
 {% if autres %}<div class="bdv-mode"><span class="bdv-case">X</span><b>{{ autres|join(', ')|upper }}</b></div>{% endif %}
 <div class="bdv-champ"><span>Transmis au Comptable le</span><i></i></div><div class="bdv-champ"><i></i></div>
 <div class="bdv-signature droite">LE CAISSIER</div></div>
-</div></div>
+</div></div>{% endset %}
+{{ deux_exemplaires(exemplaire) }}
 {% endblock %}"""
 
 DONNEES_ESSAI = """{% extends 'base.html' %}{% block content %}
@@ -6937,7 +6956,8 @@ FACTURE = """{% extends 'base.html' %}{% block content %}
 <div class="no-print actions-bon"><button onclick="window.print()">{{ ic('imprimante') }} Imprimer</button>
 <a href="{{ url_for('commande_detail', cmd_id=f.commande_id) }}">{{ ic('gauche') }} Commande {{ f.commande_numero }}</a>
 <a href="{{ url_for('factures') }}">Toutes les factures</a></div>
-<div class="bon">
+{% from 'deux_exemplaires.html' import deux_exemplaires %}
+{% set exemplaire %}<div class="bon">
 <img class="filigrane" src="{{ url_for('static', filename='fond.png') }}" alt="">
 {% if f.statut == 'annulée' %}<div class="tampon-annule">ANNULÉE</div>{% endif %}
 <div class="bon-entete">
@@ -6958,7 +6978,8 @@ FACTURE = """{% extends 'base.html' %}{% block content %}
 <tfoot><tr><td>TOTAL À PAYER</td><td class="num">{{ lignes|sum(attribute='quantite') }}</td><td></td><td class="num">{{ f.total|nombre }} {{ devise }}</td></tr></tfoot>
 </table>
 <div class="bon-pied">{{ societe.nom }} · Facture {{ f.numero }} · Édité le {{ imprime_le }} par {{ session.user.username }}</div>
-</div>
+</div>{% endset %}
+{{ deux_exemplaires(exemplaire) }}
 {% endblock %}"""
 
 LIVRAISON = """{% extends 'base.html' %}{% block content %}
@@ -6987,6 +7008,38 @@ LIVRAISON = """{% extends 'base.html' %}{% block content %}
 <div class="bon-pied">{{ societe.nom }} · Bordereau {{ liv.numero }} · Édité le {{ imprime_le }} par {{ session.user.username }}</div>
 </div>
 {% endblock %}"""
+
+DEUX_EXEMPLAIRES = """{% macro deux_exemplaires(doc) %}
+<style id="page-paysage">@page{size:A4 landscape;margin:8mm}</style>
+<p class="no-print compte avis-long" style="display:none">Ce document a trop de lignes pour tenir en deux exemplaires lisibles sur une seule feuille : chaque exemplaire sera imprimé séparément.</p>
+<div class="feuille-cadre"><div class="feuille" id="feuille"><div class="exemplaire">{{ doc }}</div><div class="exemplaire" aria-hidden="true">{{ doc }}</div></div></div>
+<script>
+(function(){
+  /* Texte le plus grand possible : on essaie des mises en page de plus en plus larges, puis on les réduit
+     à la largeur d'une demi-feuille, jusqu'à ce que le document tienne en hauteur. */
+  var f=document.getElementById('feuille'), ex=[].slice.call(f.querySelectorAll('.exemplaire')), doc=ex[0].firstElementChild;
+  function essayer(large,haut,mini,maxi){
+    for(var w=mini;w<=maxi;w+=10){
+      doc.style.width=w+'px';
+      if(doc.scrollWidth<=w&&doc.offsetHeight*large/w<=haut){
+        ex.forEach(function(e){var d=e.firstElementChild;d.style.width=w+'px';d.style.zoom=large/w;});
+        return true;
+      }
+    }
+    doc.style.width='';
+    return false;
+  }
+  function ajuster(){
+    /* hauteur utile sans la marge affichée à l'écran, moins 2 % de sécurité pour l'imprimante */
+    if(essayer(ex[0].clientWidth,parseFloat(getComputedStyle(f).height)*0.98,540,780)){return;}
+    f.classList.add('longue'); document.getElementById('page-paysage').remove();
+    document.querySelector('.avis-long').style.display='';
+    essayer(ex[0].clientWidth,269*96/25.4*0.98,ex[0].clientWidth,980);   /* A4 portrait, marges de 14 mm */
+  }
+  if(document.readyState==='complete'){ajuster();}else{window.addEventListener('load',ajuster);}
+})();
+</script>
+{% endmacro %}"""
 
 PIECES = """{% macro bloc_pieces(objet, oid, pieces, peut_ajouter, peut_retirer, types, libelles) %}
 <table><tr><th>Type</th><th>Titre</th><th>Fichier</th><th>Ajouté</th><th></th></tr>
@@ -7095,7 +7148,7 @@ app.jinja_loader = DictLoader({
     "donnees_essai.html": DONNEES_ESSAI, "ventes_inventaire.html": VENTES_INVENTAIRE, "encaissement_factures.html": ENCAISSEMENT_FACTURES,
     "bordereaux.html": BORDEREAUX, "bordereau_nouveau.html": BORDEREAU_NOUVEAU, "bordereau.html": BORDEREAU,
     "ventes.html": VENTES, "caisse.html": CAISSE, "vente_detail.html": VENTE_DETAIL, "facture_vente.html": FACTURE_VENTE, "messages.html": MESSAGES,
-    "mot_de_passe.html": MOTDEPASSE, "inventaire_stock.html": INVENTAIRE_STOCK, "reservations.html": RESERVATIONS, "inventaires.html": INVENTAIRES, "inventaire.html": INVENTAIRE, "audit.html": AUDIT, "utilisateurs.html": UTILISATEURS, "vente_bon.html": VENTE_BON, "referentiels.html": REF_HUB, "email_parametres.html": EMAIL_PARAMETRES, "mon_compte.html": MON_COMPTE, "rapports.html": RAPPORTS, "pieces.html": PIECES, "commandes.html": COMMANDES, "factures.html": FACTURES, "facture.html": FACTURE, "livraison.html": LIVRAISON,
+    "mot_de_passe.html": MOTDEPASSE, "inventaire_stock.html": INVENTAIRE_STOCK, "reservations.html": RESERVATIONS, "inventaires.html": INVENTAIRES, "inventaire.html": INVENTAIRE, "audit.html": AUDIT, "utilisateurs.html": UTILISATEURS, "vente_bon.html": VENTE_BON, "referentiels.html": REF_HUB, "email_parametres.html": EMAIL_PARAMETRES, "mon_compte.html": MON_COMPTE, "rapports.html": RAPPORTS, "pieces.html": PIECES, "deux_exemplaires.html": DEUX_EXEMPLAIRES, "commandes.html": COMMANDES, "factures.html": FACTURES, "facture.html": FACTURE, "livraison.html": LIVRAISON,
     "commande_form.html": COMMANDE_FORM, "commande.html": COMMANDE, "client_fiche.html": CLIENT_FICHE, "vaccin.html": VACCIN, "articles.html": ARTICLES, "article.html": ARTICLE,
     "ref_liste.html": REF_LISTE, "ref_edit.html": REF_EDIT,
 })
