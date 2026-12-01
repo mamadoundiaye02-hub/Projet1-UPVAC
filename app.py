@@ -68,8 +68,10 @@ ATTENTE = {"enregistrée": "Responsable vente (transmission)", "transmise": "Res
 EN_COURS = ("enregistrée", "transmise", "facturée", "validée")
 A_TRAITER = {"responsable_vente": ("enregistrée",), "responsable_stock": ("transmise", "validée"),
              "csa": ("facturée",)}
-# Emplacements de stockage : il n'y en a que deux
-EMPLACEMENTS_BASE = ("Chambre froide", "Local")
+# Emplacements de stockage (⁺ et ⁻ en exposant : chambre froide positive / négative)
+EMPLACEMENTS_BASE = ("CF⁺ Bacterio B1", "CF⁺ Bacterio B2", "CF⁻ Bacterio B1", "CF⁻ Garage",
+                     "Salle de stockage B1", "Salle de stockage B2")
+ANCIENS_EMPLACEMENTS = ("Chambre froide", "Local")   # remplacés : ils ne sont plus proposés
 # Catalogue des vaccins produits (nom, type, prix unitaire en FCFA), d'après la fiche « Variation stock de vaccins ».
 # CARBEQUIN n'a pas encore de prix : à renseigner dans le catalogue.
 CATALOGUE = (("ANABOT C", "bactérien", 120), ("CARBOSYMPTO", "bactérien", 25), ("CARBOVIN", "bactérien", 22),
@@ -82,8 +84,6 @@ MODES_CAISSE = ("comptant", "etranger", "terme")   # ventes saisies à la caisse
 MODES_PAYES = ("comptant", "etranger")             # ventes réglées en totalité au moment de la vente
 BORDEREAU_PREMIER_NUMERO = 1                       # numéro du tout premier bordereau de versement
 MODES_PAIEMENT = ("espèces", "mobile money", "virement", "chèque")
-MOTIFS_ENTREE = ("Réception", "Retour")
-MOTIFS_SORTIE = ("Vente", "Destruction", "Don")
 STATUTS_LOT = ("disponible", "réservé", "vendu")   # statut affiché d'un lot (calculé d'après le stock)
 PROVENANCES_BASE = ("Labo Bact de Dkr", "Labo Bact de Dahra", "Labo Viro de Dkr")
 MDP_STANDARD = "Vaccin@2027"                       # mot de passe initial de tout nouveau compte (à changer à la 1re connexion)
@@ -354,6 +354,15 @@ def init_db():
         con.commit()
     amorcer_catalogue(con)
     reprise_suivi(con)
+    # Nouveaux emplacements : ajoutés une seule fois. Les anciens sont archivés, pas supprimés : les lots
+    # qui s'y trouvent les gardent jusqu'à ce que le responsable stock indique leur nouvel emplacement.
+    if not con.execute("SELECT 1 FROM parametres WHERE cle='init_emplacements_2026_12'").fetchone():
+        for nom in EMPLACEMENTS_BASE:
+            if not con.execute("SELECT 1 FROM emplacements WHERE nom=?", (nom,)).fetchone():
+                con.execute("INSERT INTO emplacements(nom) VALUES (?)", (nom,))
+        for nom in ANCIENS_EMPLACEMENTS:
+            con.execute("UPDATE emplacements SET actif=0 WHERE lower(nom)=lower(?)", (nom,))
+        con.execute("INSERT INTO parametres(cle, valeur) VALUES ('init_emplacements_2026_12', '1')")
     # Compte d'exemple pour la caisse : créé une seule fois (mot de passe à changer à la 1re connexion)
     if not con.execute("SELECT 1 FROM parametres WHERE cle='init_compte_caisse'").fetchone():
         if not con.execute("SELECT 1 FROM users WHERE role='caisse' OR lower(username)='caisse'").fetchone():
@@ -441,28 +450,13 @@ def reprise_suivi(con):
 
 
 def amorcer_catalogue(con):
-    """Emplacements (Chambre froide / Local) et catalogue des vaccins avec prix : une seule fois."""
+    """Catalogue des vaccins avec prix : une seule fois."""
     def deja(cle):
         return con.execute("SELECT 1 FROM parametres WHERE cle=?", (cle,)).fetchone()
 
     def marquer(cle):
         con.execute("INSERT OR REPLACE INTO parametres(cle, valeur) VALUES (?, '1')", (cle,))
 
-    if not deja("init_emplacements"):
-        for nom in EMPLACEMENTS_BASE:
-            if not con.execute("SELECT 1 FROM emplacements WHERE lower(nom)=lower(?)", (nom,)).fetchone():
-                con.execute("INSERT INTO emplacements(nom) VALUES (?)", (nom,))
-        con.execute("UPDATE emplacements SET actif=0 WHERE lower(nom) NOT IN ('chambre froide', 'local')")
-        con.execute("UPDATE emplacements SET actif=1 WHERE lower(nom) IN ('chambre froide', 'local')")
-        marquer("init_emplacements")
-    if not deja("init_provenances"):
-        for nom in PROVENANCES_BASE:
-            if not con.execute("SELECT 1 FROM fournisseurs WHERE lower(nom)=lower(?)", (nom,)).fetchone():
-                con.execute("INSERT INTO fournisseurs(nom) VALUES (?)", (nom,))
-        marqs = ",".join("?" for _ in PROVENANCES_BASE)
-        con.execute(f"UPDATE fournisseurs SET actif=0 WHERE nom NOT IN ({marqs})", PROVENANCES_BASE)
-        con.execute(f"UPDATE fournisseurs SET actif=1 WHERE nom IN ({marqs})", PROVENANCES_BASE)
-        marquer("init_provenances")
     if not deja("init_catalogue"):
         for nom, type_, prix in CATALOGUE:
             ligne = con.execute("SELECT id, prix_unitaire FROM vaccins WHERE lower(nom)=lower(?)", (nom,)).fetchone()
@@ -539,9 +533,8 @@ DROITS = {
     "lots_gerer": ("responsable_stock",),           # réception d'un lot, changement de statut
     "articles_voir": LECTURE_STOCK,
     "articles_gerer": ("responsable_stock",),       # créer / modifier / archiver un article
-    "articles_mouvements": ("responsable_stock",),  # entrées, sorties, ajustements d'articles
-    "mouvements_voir": LECTURE_STOCK,
-    "mouvements_saisir": ("responsable_stock",),
+    "articles_mouvements": ("responsable_stock",),  # entrées, sorties, ajustements des intrants
+    "mouvements_voir": LECTURE_STOCK,               # entrées / sorties des intrants, réservations de vaccins
     "reservations_gerer": ("csa",),                 # réserver / annuler une réservation de doses (ministère, structures…)
     "referentiels_voir": LECTURE_STOCK,
     "referentiels_gerer": ("responsable_stock",),   # catégories, unités, emplacements, fournisseurs
@@ -678,9 +671,10 @@ app.jinja_env.globals["ic"] = ic
 
 # Rubrique de chaque page : icône du titre et fil d'Ariane de la barre du haut
 RUBRIQUES = (("index", "accueil", "Pilotage", "Tableau de bord"), ("rapport", "graphique", "Pilotage", "Rapports"),
-             ("lot", "seringue", "Stock", "Vaccins & lots"), ("vaccin", "seringue", "Stock", "Catalogue des vaccins"),
-             ("mouvement", "echange", "Stock", "Entrées / sorties"), ("inventaire", "inventaire", "Stock", "Inventaire"),
-             ("article", "outils", "Stock", "Articles"), ("caisse", "panier", "Vente", "Caisse"),
+             ("lot", "seringue", "Stock", "Stock vaccin"), ("vaccin", "seringue", "Stock", "Catalogue des vaccins"),
+             ("mouvement", "echange", "Stock", "Entrées / sorties (intrants)"),
+             ("reservation", "sablier", "Stock", "Réservations de vaccins"), ("inventaire", "inventaire", "Stock", "Inventaire"),
+             ("article", "outils", "Stock", "Stock intrant"), ("caisse", "panier", "Vente", "Caisse"),
              ("commande", "recu", "Vente", "Commandes"), ("ventes_inventaire", "inventaire", "Vente", "Inventaire des ventes"),
              ("vente", "billets", "Vente", "Ventes"), ("encaissement", "recu", "Vente", "Factures de vente"),
              ("bordereau", "billets", "Vente", "Bordereaux de versement"),
@@ -712,7 +706,7 @@ def inject_globals():
         nb = query("SELECT COUNT(*) AS n FROM messages WHERE destinataire_id=? AND lu=0",
                    (session["user"]["id"],), one=True)["n"]
     return {"nb_non_lus": nb, "peut_gerer": peut_gerer(), "STATUTS": STATUTS,
-            "MOTIFS_SORTIE": MOTIFS_SORTIE, "annee": date.today().year, "style_page": style_page(request.endpoint), "rubrique": rubrique(request.endpoint), "jour_fr": jour_en_lettres(date.today()), "devise": DEVISE, "TYPES_DOC": TYPES_DOC,
+            "annee": date.today().year, "style_page": style_page(request.endpoint), "rubrique": rubrique(request.endpoint), "jour_fr": jour_en_lettres(date.today()), "devise": DEVISE, "TYPES_DOC": TYPES_DOC,
             "droits": {k: droit(k) for k in DROITS}}
 
 
@@ -904,6 +898,26 @@ def nombre_en_lettres(n):
     return " ".join(parts)
 
 
+def jours_6_mois():
+    """Nombre de jours d'ici à la même date dans 6 mois (fin de mois si ce jour n'existe pas)."""
+    auj = date.today()
+    annee, mois = auj.year + (auj.month + 5) // 12, (auj.month + 5) % 12 + 1
+    return (min(bornes_mois(annee, mois)[1], date(annee, mois, 1) + timedelta(days=auj.day - 1)) - auj).days
+
+
+def grouper_emplacements(liste):
+    """[(titre, emplacements)] pour les listes déroulantes : chambres froides, local, autres."""
+    groupes = {"Chambres froides": [], "Local": [], "Autres": []}
+    for e in liste:
+        nom = e["nom"].lower()
+        groupes["Chambres froides" if nom.startswith(("cf", "chambre froide")) else
+                "Local" if nom.startswith(("salle", "local")) else "Autres"].append(e)
+    return [(titre, g) for titre, g in groupes.items() if g]
+
+
+app.jinja_env.globals.update(jours_6_mois=jours_6_mois, grouper_emplacements=grouper_emplacements)
+
+
 def jours_restants(date_peremption):
     return (date.fromisoformat(date_peremption) - date.today()).days
 
@@ -1048,6 +1062,7 @@ def index():
         return redirect(url_for("encaissement_factures"))
     alertes = []
     n_lots = n_perimes = n_proches = 0
+    six_mois = jours_6_mois()
     prochaines = []
     for l in query(STOCK_SQL + " ORDER BY l.date_peremption"):
         if l["stock"] <= 0:
@@ -1059,10 +1074,10 @@ def index():
             alertes.append(("danger", f"PÉRIMÉ : {l['vaccin_nom']} lot {l['numero_lot']} "
                                       f"({l['stock']} en stock)"))
         else:
-            if j <= 30:
+            if j <= six_mois:
                 n_proches += 1
             if len(prochaines) < 5:
-                niveau = "danger" if j <= 30 else "warning" if j <= 90 else "ok"
+                niveau = "danger" if j <= 30 else "warning" if j <= six_mois else "ok"
                 prochaines.append({"vaccin": l["vaccin_nom"], "lot": l["numero_lot"],
                                    "date": l["date_peremption"], "jours": j,
                                    "stock": l["stock"], "niveau": niveau})
@@ -1072,6 +1087,11 @@ def index():
                                                f"{l['vaccin_nom']} lot {l['numero_lot']} "
                                                f"({l['stock']} en stock)"))
                     break
+            else:
+                if j <= six_mois:
+                    alertes.append(("warning", f"Péremption dans {j} j (≤ 6 mois) : "
+                                               f"{l['vaccin_nom']} lot {l['numero_lot']} "
+                                               f"({l['stock']} en stock)"))
         if l["statut"] in ("rappelé", "quarantaine"):
             alertes.append(("warning", f"Lot {l['numero_lot']} en statut « {l['statut']} »"))
     utilisables = stocks_utilisables()
@@ -1094,7 +1114,7 @@ def index():
         for a in liste_articles({k: "" for k in ARTICLES_FILTRES}):
             if a["stock"] < a["seuil_min"]:
                 n_art_bas += 1
-                alertes.append(("danger", f"Stock bas : article {a['nom']} ({a['stock']} < seuil {a['seuil_min']})"))
+                alertes.append(("danger", f"Stock bas : intrant {a['nom']} ({a['stock']} < seuil {a['seuil_min']})"))
     vm = query("SELECT COUNT(DISTINCT v.id) AS n, "
                "COALESCE(SUM(lv.quantite * lv.prix_unitaire), 0) AS montant "
                "FROM ventes v LEFT JOIN lignes_vente lv ON lv.vente_id = v.id "
@@ -1171,8 +1191,9 @@ LOTS_FILTRES = ("q", "vaccin_id", "statut", "conformite", "delai", "du", "au", "
 def liste_lots(flt):
     sql, args = STOCK_SQL + " WHERE 1=1", []
     if flt["q"]:
-        sql += " AND (l.numero_lot LIKE ? OR e.nom LIKE ? OR f.nom LIKE ? OR v.nom LIKE ?)"
-        args += [f"%{flt['q']}%"] * 4
+        sql += (" AND (l.numero_lot LIKE ? OR e.nom LIKE ? OR f.nom LIKE ? OR v.nom LIKE ?"
+                " OR replace(replace(e.nom, '⁺', '+'), '⁻', '-') LIKE ?)")
+        args += [f"%{flt['q']}%"] * 5
     if flt["vaccin_id"].isdigit():
         sql += " AND l.vaccin_id=?"
         args.append(int(flt["vaccin_id"]))
@@ -1194,32 +1215,32 @@ def liste_lots(flt):
             continue
         if flt["delai"] == "perimes" and j >= 0:
             continue
+        if flt["delai"] == "6mois" and not 0 <= j <= jours_6_mois():
+            continue
         if flt["delai"].isdigit() and not 0 <= j <= int(flt["delai"]):
             continue
         res.append(dict(l, jours=j))
     return res
 
 
-MOUVEMENTS_FILTRES = ("q", "type", "nature", "vaccin_id", "du", "au")
+MOUVEMENTS_FILTRES = ("q", "type", "article_id", "du", "au")
 
 
 def liste_mouvements(flt):
-    sql = ("SELECT m.*, l.numero_lot, v.nom AS vaccin_nom, u.username FROM mouvements m"
-           " JOIN lots l ON l.id=m.lot_id JOIN vaccins v ON v.id=l.vaccin_id"
+    """Entrées et sorties des intrants. Les vaccins entrent par la réception d'un lot et sortent par les
+    ventes, livraisons, témoins et destructions : leur historique est sur la fiche de chaque lot."""
+    sql = ("SELECT m.*, a.nom AS article_nom, un.nom AS unite_nom, u.username FROM mouvements_articles m"
+           " JOIN articles a ON a.id=m.article_id JOIN unites un ON un.id=a.unite_id"
            " LEFT JOIN users u ON u.id=m.user_id WHERE 1=1")
     args = []
     if flt["q"]:
-        sql += " AND (l.numero_lot LIKE ? OR v.nom LIKE ? OR m.motif LIKE ? OR u.username LIKE ?)"
+        sql += " AND (a.nom LIKE ? OR a.reference LIKE ? OR m.motif LIKE ? OR u.username LIKE ?)"
         args += [f"%{flt['q']}%"] * 4
     if flt["type"] in ("ENTREE", "SORTIE"):
-        sql += " AND m.type=?"
-        args.append(flt["type"])
-    if flt["nature"] in ("TEMOIN", "DETRUIT"):
-        sql += " AND m.nature=?"
-        args.append(flt["nature"])
-    if flt["vaccin_id"].isdigit():
-        sql += " AND l.vaccin_id=?"
-        args.append(int(flt["vaccin_id"]))
+        sql += " AND m.delta " + ("> 0" if flt["type"] == "ENTREE" else "< 0")
+    if flt["article_id"].isdigit():
+        sql += " AND m.article_id=?"
+        args.append(int(flt["article_id"]))
     if flt["du"]:
         sql += " AND substr(m.date,1,10) >= ?"
         args.append(flt["du"])
@@ -1321,7 +1342,7 @@ def lots():
         elif fab is None or per is None or per <= fab:
             erreur = "Dates invalides : la péremption doit être postérieure à la fabrication."
         elif emplacement is None:
-            erreur = "Choisissez l'emplacement : Chambre froide ou Local."
+            erreur = "Choisissez l'emplacement dans la liste."
         elif provenance not in PROVENANCES_BASE:
             erreur = "Choisissez la provenance du lot dans la liste."
         elif query("SELECT 1 FROM lots WHERE lower(numero_lot)=lower(?)", (numero,), one=True):
@@ -1352,6 +1373,8 @@ def lots():
         flash("Lot enregistré et entrée de stock créée.", "success")
         return retour
     flt = args_filtres(*LOTS_FILTRES)
+    a_placer = query("SELECT COUNT(*) AS n FROM (" + STOCK_SQL + ") x LEFT JOIN emplacements em"
+                     " ON em.id=x.emplacement_id WHERE x.stock > 0 AND COALESCE(em.actif, 0)=0", one=True)["n"]
     catalogue = {v["nom"].lower(): {"prix": v["prix_unitaire"]}
                  for v in query("SELECT nom, prix_unitaire FROM vaccins WHERE actif=1")}
     return render_template("lots.html", lots=liste_lots(flt), flt=flt, fq=filtres_actifs(flt),
@@ -1359,7 +1382,7 @@ def lots():
                            vaccins_tous=query("SELECT id, nom FROM vaccins ORDER BY nom COLLATE NOCASE"),
                            fournisseurs=query("SELECT id, nom FROM fournisseurs WHERE actif=1 ORDER BY nom COLLATE NOCASE"),
                            emplacements=query("SELECT id, nom FROM emplacements WHERE actif=1 ORDER BY nom COLLATE NOCASE"),
-                           STATUTS_LOT=STATUTS_LOT, catalogue_js=catalogue, types_vaccin=TYPES_VACCIN)
+                           STATUTS_LOT=STATUTS_LOT, a_placer=a_placer, catalogue_js=catalogue, types_vaccin=TYPES_VACCIN)
 
 
 @app.route("/lots/<int:lot_id>", methods=["GET", "POST"])
@@ -1386,46 +1409,52 @@ def lot_detail(lot_id):
     return render_template("lot.html", lot=lot, jours=jours_restants(lot["date_peremption"]),
                            mouvements=mouvements, clients=clients,
                            pieces=pieces_de("lot", lot_id) if droit("pj_fournisseur_voir") else [],
-                           types_pj=OBJETS_PJ["lot"]["types"])
+                           types_pj=OBJETS_PJ["lot"]["types"], emplacements=choix_ref("emplacements"))
 
 
-# ---------------------------------------------------------------- Entrées / sorties
+@app.route("/lots/<int:lot_id>/emplacement", methods=["POST"])
+@roles(*DROITS["lots_gerer"])
+def lot_emplacement(lot_id):
+    lot = query(STOCK_SQL + " WHERE l.id=?", (lot_id,), one=True)
+    if lot is None:
+        flash("Lot introuvable.", "danger")
+        return redirect(url_for("lots"))
+    eid = ref_id("emplacements", request.form.get("emplacement_id"))
+    if eid is None:
+        flash("Choisissez l'emplacement dans la liste.", "danger")
+    elif eid != lot["emplacement_id"]:
+        nom = query("SELECT nom FROM emplacements WHERE id=?", (eid,), one=True)["nom"]
+        execute("UPDATE lots SET emplacement_id=? WHERE id=?", (eid, lot_id))
+        audit(f"Lot {lot['numero_lot']} : emplacement {lot['emplacement_nom'] or '—'} → {nom}")
+        flash(f"Lot {lot['numero_lot']} : emplacement « {nom} » enregistré.", "success")
+    return redirect(url_for("lot_detail", lot_id=lot_id))
+
+
+# ---------------------------------------------------------------- Entrées / sorties (intrants seulement)
 @app.route("/mouvements", methods=["GET", "POST"])
 @roles(*DROITS["mouvements_voir"])
 def mouvements():
     if request.method == "POST":
-        if not droit("mouvements_saisir"):
-            flash("Action réservée à un autre rôle : la saisie des entrées et sorties revient au responsable stock.", "danger")
-            return redirect(url_for("mouvements"))
-        lot = query(STOCK_SQL + " WHERE l.id=?", (int(request.form["lot_id"]),), one=True)
-        type_ = request.form["type"]
-        qte = int(request.form["quantite"])
-        motif = request.form.get("motif", "")
-        if qte <= 0 or lot is None or type_ not in ("ENTREE", "SORTIE") \
-                or motif not in (MOTIFS_ENTREE if type_ == "ENTREE" else MOTIFS_SORTIE):
-            flash("Saisie invalide : choisissez un type et un motif de la liste.", "danger")
-        elif type_ == "SORTIE" and qte > lot["stock"] - lot["reserve"]:
-            flash(f"Stock insuffisant : {lot['stock'] - lot['reserve']} dose(s) non réservée(s) disponible(s)"
-                  f" ({lot['reserve']} réservée(s) pour des clients).", "danger")
-        else:
-            execute("INSERT INTO mouvements(lot_id,type,quantite,motif,date,user_id,nature)"
-                    " VALUES (?,?,?,?,?,?,?)",
-                    (lot["id"], type_, qte, motif, now(), session["user"]["id"],
-                     "DETRUIT" if motif == "Destruction" else None))
-            audit(f"{type_} {qte} du lot {lot['numero_lot']} ({motif})")
-            flash("Mouvement enregistré.", "success")
-        return redirect(url_for("mouvements"))
+        return article_mouvement(entier(request.form.get("article_id"), 1) or 0)
     flt = args_filtres(*MOUVEMENTS_FILTRES)
     tous = liste_mouvements(flt)
-    reservations = query("SELECT r.*, c.nom AS client, l.numero_lot, v.nom AS vaccin_nom, u.username"
-                         " FROM reservations r JOIN clients c ON c.id=r.client_id JOIN lots l ON l.id=r.lot_id"
-                         " JOIN vaccins v ON v.id=l.vaccin_id LEFT JOIN users u ON u.id=r.user_id"
-                         " WHERE r.actif=1 ORDER BY r.id DESC")
+    vide = {k: "" for k in ARTICLES_FILTRES}
     return render_template("mouvements.html", mouvements=tous[:200], total=len(tous), flt=flt,
-                           fq=filtres_actifs(flt), reservations=reservations,
-                           MOTIFS_ENTREE=MOTIFS_ENTREE,
+                           fq=filtres_actifs(flt), NATURES=NATURES_ART, intrants=liste_articles(vide),
+                           intrants_tous=liste_articles(dict(vide, archives="1")))
+
+
+# ---------------------------------------------------------------- Réservations de vaccins
+@app.route("/reservations")
+@roles(*DROITS["mouvements_voir"])
+def reservations():
+    return render_template("reservations.html",
+                           reservations=query(
+                               "SELECT r.*, c.nom AS client, l.numero_lot, v.nom AS vaccin_nom, u.username"
+                               " FROM reservations r JOIN clients c ON c.id=r.client_id JOIN lots l ON l.id=r.lot_id"
+                               " JOIN vaccins v ON v.id=l.vaccin_id LEFT JOIN users u ON u.id=r.user_id"
+                               " WHERE r.actif=1 ORDER BY r.id DESC"),
                            clients=query("SELECT id, nom FROM clients ORDER BY nom COLLATE NOCASE"),
-                           vaccins=query("SELECT id, nom FROM vaccins ORDER BY nom"),
                            lots=query(STOCK_SQL + " ORDER BY l.date_peremption"))
 
 
@@ -1450,7 +1479,7 @@ def mouvement_reservation():
                  f"Le CSA a réservé {qte} dose(s) de {lot['vaccin_nom']} (lot {lot['numero_lot']}) pour {client['nom']}."
                  " Ces doses ne doivent pas être vendues à d'autres clients.", roles_dest=("responsable_stock",))
         flash(f"{qte} dose(s) du lot {lot['numero_lot']} réservée(s) pour {client['nom']}.", "success")
-    return redirect(url_for("mouvements") + "#reservations")
+    return redirect(url_for("reservations"))
 
 
 @app.route("/mouvements/reservation/<int:rid>/annuler", methods=["POST"])
@@ -1465,7 +1494,7 @@ def mouvement_reservation_annuler(rid):
                  f"Le CSA a annulé la réservation de {r['quantite']} dose(s) du lot {r['numero_lot']} pour {r['client']} :"
                  " ces doses sont de nouveau disponibles.", roles_dest=("responsable_stock",))
         flash("Réservation annulée : les doses sont de nouveau disponibles.", "success")
-    return redirect(url_for("mouvements") + "#reservations")
+    return redirect(url_for("reservations"))
 
 
 # ---------------------------------------------------------------- Témoins et destructions d'un lot
@@ -1646,19 +1675,20 @@ def fiche_ajouter(vid):
 
 
 # ---------------------------------------------------------------- Pièces jointes (factures, bons de livraison…)
-TYPES_DOC = {"fiche_fabrication": "Fiche de fabrication", "facture_fournisseur": "Facture fournisseur", "bl_fournisseur": "Bon de livraison fournisseur",
+TYPES_DOC = {"fiche_fabrication": "Fiche de fabrication (LIAS)", "facture_fournisseur": "Facture fournisseur", "bl_fournisseur": "Bon de livraison fournisseur",
              "facture_client": "Facture client", "bl_client": "Bon de livraison signé (client)",
              "autre": "Autre document"}
+# « bl_fournisseur » n'est plus proposé, mais son libellé reste pour les documents déjà joints.
 # objet -> types de documents autorisés, droit de consultation, droit d'ajout
-OBJETS_PJ = {"lot": {"types": ("fiche_fabrication", "bl_fournisseur", "autre"),
+OBJETS_PJ = {"lot": {"types": ("fiche_fabrication", "autre"),
                      "voir": "pj_fournisseur_voir", "gerer": "pj_fournisseur_gerer", "table": "lots"},
-             "article_mvt": {"types": ("facture_fournisseur", "bl_fournisseur", "autre"),
+             "article_mvt": {"types": ("facture_fournisseur", "autre"),
                              "voir": "pj_fournisseur_voir", "gerer": "pj_fournisseur_gerer",
                              "table": "mouvements_articles"},
              "commande": {"types": ("facture_client", "bl_client", "autre"),
                           "voir": "pj_commande_voir", "gerer": "pj_commande_gerer", "table": "commandes"}}
-FICHIERS_FOURNISSEUR = (("facture_fichier", "facture_fournisseur"), ("bl_fichier", "bl_fournisseur"))
-FICHIERS_LOT = (("fiche_fichier", "fiche_fabrication"), ("bl_fichier", "bl_fournisseur"))
+FICHIERS_FOURNISSEUR = (("facture_fichier", "facture_fournisseur"),)
+FICHIERS_LOT = (("fiche_fichier", "fiche_fabrication"),)
 MAX_PIECES = 20
 
 
@@ -2527,7 +2557,7 @@ def lots_a_surveiller():
             motif = "Périmé"
         elif l["statut"] in ("quarantaine", "rappelé"):
             motif = l["statut"].capitalize()
-        elif j <= 90:
+        elif j <= jours_6_mois():
             motif = f"Expire dans {j} j"
         else:
             continue
@@ -2542,7 +2572,7 @@ def alertes_stock():
             lignes.append(["Vaccin", v["nom"], vendable.get(v["id"], 0), v["seuil_min"]])
     for a in liste_articles({k: "" for k in ARTICLES_FILTRES}):
         if a["stock"] < a["seuil_min"]:
-            lignes.append(["Article", a["nom"], a["stock"], a["seuil_min"]])
+            lignes.append(["Intrant", a["nom"], a["stock"], a["seuil_min"]])
     return lignes
 
 
@@ -2573,7 +2603,7 @@ def tableaux_commun(vaccins, du, au, avec_articles=True):
                          None, ["g", "d", "d", "d"]))
     if avec_articles:
         arts = donnees_articles(du, au)
-        blocs.append(tableau("Stock général (articles)", ["Article", "Unité", "Stock début", "Entrées", "Sorties", "Stock fin", "Seuil"],
+        blocs.append(tableau("Stock intrant", ["Intrant", "Unité", "Stock début", "Entrées", "Sorties", "Stock fin", "Seuil"],
                              [[a["nom"], a["unite"], a["stock_debut"], a["entrees"], a["sorties"], a["stock_fin"], a["seuil_min"]]
                               for a in arts if any((a["stock_debut"], a["entrees"], a["sorties"], a["stock_fin"]))],
                              None, ["g", "g", "d", "d", "d", "d", "d"]))
@@ -2688,12 +2718,12 @@ def rapport_global(par):
             ("Stock de vaccins (tous statuts)", sum(v["stock_fin"] for v in vaccins), "doses"),
             ("Vendable à ce jour", sum(vendable.values()), "doses"),
             ("Lots à surveiller", len(surveiller), ""),
-            ("Articles sous le seuil", sum(1 for a in articles if a["stock"] < a["seuil_min"]), ""),
+            ("Intrants sous le seuil", sum(1 for a in articles if a["stock"] < a["seuil_min"]), ""),
             ("Commandes en cours", sum(n_ for st_, n_ in act["commandes"] if st_ in EN_COURS), ""),
             ("Chiffre d'affaires livré (cumul)", sum(v["ca"] for v in vaccins), DEVISE)]},
         tableau("Vaccins : état du stock", ["Vaccin", "Type", "Stock total", "Vendable", "Seuil", "État"], etat_vaccins,
                 None, ["g", "g", "d", "d", "d", "g"], "Aucun vaccin.", "Vaccins - stock"),
-        tableau("Stock général (articles)", ["Article", "Catégorie", "Unité", "Stock", "Seuil", "État"],
+        tableau("Stock intrant", ["Intrant", "Catégorie", "Unité", "Stock", "Seuil", "État"],
                 [[a["nom"], a["categorie_nom"], a["unite_nom"], a["stock"], a["seuil_min"],
                   "Stock bas" if a["stock"] < a["seuil_min"] else "OK"] for a in articles], None,
                 ["g", "g", "g", "d", "d", "g"]),
@@ -3516,7 +3546,7 @@ def lire_article(courant=None):
     f = request.form
     nom = f.get("nom", "").strip()[:120]
     if not nom:
-        return None, "Le nom de l'article est obligatoire."
+        return None, "Le nom de l'intrant est obligatoire."
     categorie = ref_valide("categories", f.get("categorie_id"), courant["categorie_id"] if courant else None)
     unite = ref_valide("unites", f.get("unite_id"), courant["unite_id"] if courant else None)
     if categorie is None or unite is None:
@@ -3557,14 +3587,14 @@ def articles():
         elif initial is None:
             flash("Le stock initial doit être un nombre entier positif ou nul.", "danger")
         elif query("SELECT 1 FROM articles WHERE lower(nom)=lower(?)", (vals["nom"],), one=True):
-            flash(f"Un article « {vals['nom']} » existe déjà.", "danger")
+            flash(f"Un intrant « {vals['nom']} » existe déjà.", "danger")
         else:
             aid = execute(f"INSERT INTO articles({', '.join(vals)}) VALUES ({', '.join('?' for _ in vals)})",
                           tuple(vals.values()))
             if initial:
                 enregistrer_mouvement_article(aid, "STOCK_INITIAL", initial, "Stock initial")
-            audit(f"Article créé : {vals['nom']}" + (f" (stock initial {initial})" if initial else ""))
-            flash(f"Article « {vals['nom']} » créé.", "success")
+            audit(f"Intrant créé : {vals['nom']}" + (f" (stock initial {initial})" if initial else ""))
+            flash(f"Intrant « {vals['nom']} » créé.", "success")
             return redirect(url_for("article_detail", aid=aid))
         return redirect(url_for("articles"))
     flt = args_filtres(*ARTICLES_FILTRES)
@@ -3577,7 +3607,7 @@ def articles():
 def article_detail(aid):
     a = query(ARTICLES_SQL + " WHERE a.id=?", (aid,), one=True)
     if a is None:
-        flash("Article introuvable.", "danger")
+        flash("Intrant introuvable.", "danger")
         return redirect(url_for("articles"))
     if request.method == "POST":
         if not droit("articles_gerer"):
@@ -3587,10 +3617,10 @@ def article_detail(aid):
         if erreur:
             flash(erreur, "danger")
         elif query("SELECT 1 FROM articles WHERE lower(nom)=lower(?) AND id<>?", (vals["nom"], aid), one=True):
-            flash(f"Un article « {vals['nom']} » existe déjà.", "danger")
+            flash(f"Un intrant « {vals['nom']} » existe déjà.", "danger")
         else:
             execute(f"UPDATE articles SET {', '.join(k + '=?' for k in vals)} WHERE id=?", (*vals.values(), aid))
-            audit(f"Article modifié : {a['nom']}" + (f" → {vals['nom']}" if vals["nom"] != a["nom"] else ""))
+            audit(f"Intrant modifié : {a['nom']}" + (f" → {vals['nom']}" if vals["nom"] != a["nom"] else ""))
             flash("Modifications enregistrées.", "success")
             return redirect(url_for("article_detail", aid=aid))
         a = query(ARTICLES_SQL + " WHERE a.id=?", (aid,), one=True)
@@ -3616,15 +3646,16 @@ def article_detail(aid):
 @roles(*DROITS["articles_mouvements"])
 def article_mouvement(aid):
     a = query(ARTICLES_SQL + " WHERE a.id=?", (aid,), one=True)
+    depuis_liste = request.endpoint == "mouvements"   # saisie depuis la page Entrées / sorties
     if a is None:
-        flash("Article introuvable.", "danger")
-        return redirect(url_for("articles"))
-    retour = redirect(url_for("article_detail", aid=aid))
+        flash("Intrant introuvable.", "danger")
+        return redirect(url_for("mouvements" if depuis_liste else "articles"))
+    retour = redirect(url_for("mouvements") if depuis_liste else url_for("article_detail", aid=aid))
     nature = request.form.get("nature", "")
     quantite = entier(request.form.get("quantite"), 1)
     motif = request.form.get("motif", "").strip()[:200]
     if not a["actif"]:
-        flash("Cet article est archivé : restaurez-le avant d'enregistrer un mouvement.", "danger")
+        flash("Cet intrant est archivé : restaurez-le avant d'enregistrer un mouvement.", "danger")
     elif nature not in NATURES_ART:
         flash("Choisissez le type de mouvement.", "danger")
     elif quantite is None:
@@ -3633,7 +3664,7 @@ def article_mouvement(aid):
         flash("Le motif est obligatoire pour une sortie ou un ajustement.", "danger")
     elif nature == "STOCK_INITIAL" and query("SELECT 1 FROM mouvements_articles WHERE article_id=?",
                                              (aid,), one=True):
-        flash("Le stock initial ne peut être saisi que sur un article sans mouvement.", "danger")
+        flash("Le stock initial ne peut être saisi que sur un intrant sans mouvement.", "danger")
     else:
         sens = 1 if nature in ("STOCK_INITIAL", "ENTREE") else -1
         if nature == "AJUSTEMENT":
@@ -3650,12 +3681,12 @@ def article_mouvement(aid):
             for type_doc, stocke, original, taille in fichiers:
                 ajouter_piece("article_mvt", mouvement_id, type_doc, "", stocke, original, taille)
             apres = a["stock"] + delta
-            audit(f"Article {a['nom']} : {NATURES_ART[nature].split(' (')[0].lower()} "
+            audit(f"Intrant {a['nom']} : {NATURES_ART[nature].split(' (')[0].lower()} "
                   f"{'+' if delta > 0 else ''}{delta} (stock {apres})")
             flash(f"Mouvement enregistré : stock {apres} {a['unite_nom']}.", "success")
             if a["stock"] >= a["seuil_min"] > apres:
                 notifier_admins(f"Stock bas : {a['nom']}",
-                                f"L'article « {a['nom']} » est passé sous son seuil minimal "
+                                f"L'intrant « {a['nom']} » est passé sous son seuil minimal "
                                 f"({apres} {a['unite_nom']} pour un seuil de {a['seuil_min']}).")
     return retour
 
@@ -3665,14 +3696,14 @@ def article_mouvement(aid):
 def article_archiver(aid):
     a = query(ARTICLES_SQL + " WHERE a.id=?", (aid,), one=True)
     if a is None:
-        flash("Article introuvable.", "danger")
+        flash("Intrant introuvable.", "danger")
         return redirect(url_for("articles"))
     if a["actif"] and a["stock"] != 0:
         flash(f"« {a['nom']} » a encore {a['stock']} {a['unite_nom']} en stock : archivage impossible.", "danger")
     else:
         nouveau = 0 if a["actif"] else 1
         execute("UPDATE articles SET actif=? WHERE id=?", (nouveau, aid))
-        audit(f"Article {'restauré' if nouveau else 'archivé'} : {a['nom']}")
+        audit(f"Intrant {'restauré' if nouveau else 'archivé'} : {a['nom']}")
         flash(f"« {a['nom']} » {'restauré' if nouveau else 'archivé'}.", "success")
     return redirect(url_for("article_detail", aid=aid))
 
@@ -3682,7 +3713,7 @@ def article_archiver(aid):
 def article_supprimer(aid):
     a = query("SELECT * FROM articles WHERE id=?", (aid,), one=True)
     if a is None:
-        flash("Article introuvable.", "danger")
+        flash("Intrant introuvable.", "danger")
         return redirect(url_for("articles"))
     if query("SELECT 1 FROM mouvements_articles WHERE article_id=? AND nature IN ('SORTIE','AJUSTEMENT')",
              (aid,), one=True):
@@ -3694,8 +3725,8 @@ def article_supprimer(aid):
     con.execute("DELETE FROM mouvements_articles WHERE article_id=?", (aid,))
     con.execute("DELETE FROM articles WHERE id=?", (aid,))
     con.commit()
-    audit(f"Article supprimé : {a['nom']}")
-    flash(f"Article « {a['nom']} » supprimé.", "success")
+    audit(f"Intrant supprimé : {a['nom']}")
+    flash(f"Intrant « {a['nom']} » supprimé.", "success")
     return redirect(url_for("articles"))
 
 
@@ -3714,8 +3745,8 @@ def export_articles():
                 ws.cell(row=r, column=c).fill = PatternFill("solid", fgColor="FFE8B3")
                 ws.cell(row=r, column=c).font = Font(bold=True, color="9B5B00")
 
-    return classeur_excel("Articles", "Stock général : articles",
-                          ["Article", "Référence", "Catégorie", "Unité", "Fournisseur", "Emplacement",
+    return classeur_excel("Stock intrant", "Stock intrant",
+                          ["Intrant", "Référence", "Catégorie", "Unité", "Fournisseur", "Emplacement",
                            "Stock", "Seuil minimal", "État"],
                           lignes, [28, 14, 18, 12, 22, 20, 10, 14, 12], "articles", colorer=colorer)
 
@@ -3723,21 +3754,21 @@ def export_articles():
 # ---------------------------------------------------------------- Référentiels
 REFERENTIELS = {
     "categories": {"titre": "Catégories", "ico": "etiquette", "table": "categories",
-                   "desc": "familles d'articles (vaccins, intrants, matériel…)",
+                   "desc": "familles d'intrants (intrants, matériel…)",
                    "champs": [("nom", "Nom", True), ("description", "Description", False)],
                    "usage": "(SELECT COUNT(*) FROM articles WHERE categorie_id = t.id)",
-                   "usage_label": "article(s)"},
+                   "usage_label": "intrant(s)"},
     "unites": {"titre": "Unités", "ico": "regle", "table": "unites",
                "desc": "dose, flacon, boîte…",
                "champs": [("nom", "Nom", True), ("symbole", "Symbole", False)],
                "usage": "(SELECT COUNT(*) FROM articles WHERE unite_id = t.id)",
-               "usage_label": "article(s)"},
+               "usage_label": "intrant(s)"},
     "emplacements": {"titre": "Emplacements", "ico": "epingle", "table": "emplacements",
                      "desc": "chambres froides, rayons, magasins…",
                      "champs": [("nom", "Nom", True), ("description", "Description", False)],
                      "usage": "((SELECT COUNT(*) FROM lots WHERE emplacement_id = t.id)"
                               " + (SELECT COUNT(*) FROM articles WHERE emplacement_id = t.id))",
-                     "usage_label": "lot(s) ou article(s)"},
+                     "usage_label": "lot(s) ou intrant(s)"},
     "fournisseurs": {"titre": "Fournisseurs", "ico": "camion", "table": "fournisseurs",
                      "desc": "base des fournisseurs",
                      "champs": [("nom", "Nom", True), ("contact", "Contact", False),
@@ -3745,7 +3776,7 @@ REFERENTIELS = {
                                 ("adresse", "Adresse", False)],
                      "usage": "((SELECT COUNT(*) FROM lots WHERE fournisseur_id = t.id)"
                               " + (SELECT COUNT(*) FROM articles WHERE fournisseur_id = t.id))",
-                     "usage_label": "lot(s) ou article(s)"},
+                     "usage_label": "lot(s) ou intrant(s)"},
 }
 
 
@@ -4178,7 +4209,7 @@ def export_stock():
             for c in (4, 5):
                 ws.cell(row=r, column=c).fill = PatternFill("solid", fgColor="F8D7DA")
                 ws.cell(row=r, column=c).font = Font(bold=True, color="9B1C1C")
-        elif v[4] <= 30:
+        elif v[4] <= jours_6_mois():
             ws.cell(row=r, column=5).fill = PatternFill("solid", fgColor="FFE8B3")
         if v[8] in ("quarantaine", "rappelé"):
             ws.cell(row=r, column=9).font = Font(bold=True, color="B36B00")
@@ -4197,12 +4228,11 @@ def export_stock():
 @roles(*DROITS["mouvements_voir"])
 def export_mouvements():
     rows = liste_mouvements(args_filtres(*MOUVEMENTS_FILTRES))
-    lignes = [[m["date"].replace("T", " "), m["vaccin_nom"], m["numero_lot"],
-               filtre_type_mvt(m["type"], m["nature"]),
-               m["quantite"], m["motif"], m["username"]] for m in rows]
-    return classeur_excel("Mouvements", "Entrées et sorties de stock",
-                          ["Date", "Vaccin", "N° lot", "Type", "Quantité", "Motif", "Utilisateur"],
-                          lignes, [20, 26, 16, 12, 12, 28, 16], "mouvements_stock")
+    lignes = [[m["date"].replace("T", " "), m["article_nom"], NATURES_ART.get(m["nature"], m["nature"]),
+               m["delta"], m["unite_nom"], m["motif"], m["username"]] for m in rows]
+    return classeur_excel("Entrées et sorties", "Entrées et sorties des intrants",
+                          ["Date", "Intrant", "Type", "Quantité (+/-)", "Unité", "Motif", "Utilisateur"],
+                          lignes, [20, 28, 28, 14, 12, 32, 16], "mouvements_intrants")
 
 
 @app.route("/export/ventes.xlsx")
@@ -4932,6 +4962,44 @@ def messages():
 
 
 # ---------------------------------------------------------------- Inventaire
+def tableau_inventaire():
+    """Stock disponible (lots conformes et non périmés, doses réservées comprises) et valeur au prix du
+    catalogue, par vaccin. Renvoie (lignes, doses en stock mais non disponibles)."""
+    auj, dispo, exclues = date.today().isoformat(), {}, 0
+    for l in query(STOCK_SQL):
+        if l["statut"] == "conforme" and l["date_peremption"] >= auj:
+            dispo[l["vaccin_id"]] = dispo.get(l["vaccin_id"], 0) + l["stock"]
+        else:
+            exclues += l["stock"]
+    lignes = [{"vaccin": v["nom"], "type": v["type"], "prix": v["prix_unitaire"], "stock": dispo.get(v["id"], 0),
+               "valeur": dispo.get(v["id"], 0) * v["prix_unitaire"]}
+              for v in query("SELECT * FROM vaccins ORDER BY nom COLLATE NOCASE") if v["actif"] or dispo.get(v["id"])]
+    return lignes, exclues
+
+
+@app.route("/inventaire/stock")
+@roles(*DROITS["inventaire_voir"])
+def inventaire_stock():
+    lignes, exclues = tableau_inventaire()
+    types = {}
+    for l in lignes:
+        t = types.setdefault(l["type"], {"stock": 0, "valeur": 0})
+        t["stock"] += l["stock"]
+        t["valeur"] += l["valeur"]
+    return render_template("inventaire_stock.html", lignes=lignes, exclues=exclues, types=types,
+                           date_jour=date.today().isoformat(),
+                           stock=sum(l["stock"] for l in lignes), valeur=sum(l["valeur"] for l in lignes))
+
+
+@app.route("/export/inventaire-stock.xlsx")
+@roles(*DROITS["inventaire_voir"])
+def export_inventaire_stock():
+    return classeur_excel("Inventaire du stock", f"Inventaire du stock de vaccins au {date_fr_txt(date.today())}",
+                          ["Vaccin", "Type de vaccin", "Stock disponible", f"Valeur ({DEVISE})"],
+                          [[l["vaccin"], l["type"], l["stock"], float(l["valeur"])] for l in tableau_inventaire()[0]],
+                          [30, 20, 18, 20], "inventaire_stock", colonnes_total=(3, 4))
+
+
 @app.route("/inventaire")
 @roles(*DROITS["inventaire_voir"])
 def inventaires():
@@ -5586,11 +5654,12 @@ html[data-theme=sombre] .theme-btn,html[data-theme=sombre] .flash .fermer,html[d
 {{ lien(url_for('index'), ep == 'index', 'accueil', 'Tableau de bord') }}
 {% if droits.rapports_voir %}{{ lien(url_for('rapports'), ep.startswith('rapport'), 'graphique', 'Rapports') }}{% endif %}
 {% endcall %}
-{% call groupe('Stock', 'colis', ep.startswith('lot') or ep.startswith('vaccin') or ep.startswith('mouvement') or ep.startswith('inventaire') or ep.startswith('article')) %}
-{{ lien(url_for('lots'), ep.startswith('lot') or ep.startswith('vaccin'), 'seringue', 'Vaccins & lots') }}
-{% if droits.mouvements_voir %}{{ lien(url_for('mouvements'), ep.startswith('mouvement'), 'echange', 'Entrées / sorties') }}{% endif %}
-{% if droits.inventaire_voir %}{{ lien(url_for('inventaires'), ep.startswith('inventaire'), 'inventaire', 'Inventaire') }}{% endif %}
-{% if droits.articles_voir %}{{ lien(url_for('articles'), ep.startswith('article'), 'outils', 'Articles') }}{% endif %}
+{% call groupe('Stock', 'colis', ep.startswith('lot') or ep.startswith('vaccin') or ep.startswith('mouvement') or ep.startswith('reservation') or ep.startswith('inventaire') or ep.startswith('article')) %}
+{{ lien(url_for('lots'), ep.startswith('lot') or ep.startswith('vaccin'), 'seringue', 'Stock vaccin') }}
+{% if droits.articles_voir %}{{ lien(url_for('articles'), ep.startswith('article'), 'outils', 'Stock intrant') }}{% endif %}
+{% if droits.mouvements_voir %}{{ lien(url_for('mouvements'), ep.startswith('mouvement'), 'echange', 'Entrées / sorties (intrants)') }}
+{{ lien(url_for('reservations'), ep.startswith('reservation'), 'sablier', 'Réservations de vaccins') }}{% endif %}
+{% if droits.inventaire_voir %}{{ lien(url_for('inventaire_stock'), ep.startswith('inventaire'), 'inventaire', 'Inventaire') }}{% endif %}
 {% endcall %}{% endif %}
 {% if droits.clients_voir or droits.commandes_voir or droits.ventes_voir or droits.ventes_saisir or droits.factures_voir or droits.factures_vente_voir or droits.bordereaux_voir %}
 {% call groupe('Vente', 'panier', ep.startswith('encaissement') or ep.startswith('bordereau') or ep.startswith('caisse') or ep.startswith('commande') or ep.startswith('vente') or ep.startswith('facture') or ep.startswith('client')) %}
@@ -5749,9 +5818,9 @@ INDEX = """{% extends 'base.html' %}{% block content %}
 <a class="carte c-vert" href="{{ url_for('lots', stock=1) }}"><span class="ico">{{ ic('seringue') }}</span><div><b>{{ stats.doses|nombre }}</b><small>Doses vendables en stock</small></div><span class="fleche">›</span></a>
 <a class="carte c-bleu" href="{{ url_for('lots', stock=1) }}"><span class="ico">{{ ic('colis') }}</span><div><b>{{ stats.lots }}</b><small>Lots en stock · {{ stats.nb_vaccins }} vaccin(s) au catalogue</small></div><span class="fleche">›</span></a>
 <a class="carte {{ 'c-rouge' if stats.perimes else 'c-vert' }}" href="{{ url_for('lots', delai='perimes', stock=1) }}"><span class="ico">{{ ic('interdit') }}</span><div><b>{{ stats.perimes }}</b><small>Lot(s) périmé(s) avec stock</small></div><span class="fleche">›</span></a>
-<a class="carte {{ 'c-orange' if stats.proches else 'c-vert' }}" href="{{ url_for('lots', delai='30', stock=1) }}"><span class="ico">{{ ic('sablier') }}</span><div><b>{{ stats.proches }}</b><small>Lot(s) expirant sous 30 jours</small></div><span class="fleche">›</span></a>
+<a class="carte {{ 'c-orange' if stats.proches else 'c-vert' }}" href="{{ url_for('lots', delai='6mois', stock=1) }}"><span class="ico">{{ ic('sablier') }}</span><div><b>{{ stats.proches }}</b><small>Lot(s) expirant sous 6 mois</small></div><span class="fleche">›</span></a>
 <a class="carte {{ 'c-orange' if stats.bas else 'c-vert' }}" href="#stock-vaccins"><span class="ico">{{ ic('baisse') }}</span><div><b>{{ stats.bas }}</b><small>Vaccin(s) sous le seuil minimal</small></div><span class="fleche">›</span></a>
-{% if droits.articles_voir %}<a class="carte {{ 'c-orange' if stats.art_bas else 'c-vert' }}" href="{{ url_for('articles', etat='bas') }}"><span class="ico">{{ ic('outils') }}</span><div><b>{{ stats.art_bas }}</b><small>Article(s) sous le seuil minimal</small></div><span class="fleche">›</span></a>{% endif %}
+{% if droits.articles_voir %}<a class="carte {{ 'c-orange' if stats.art_bas else 'c-vert' }}" href="{{ url_for('articles', etat='bas') }}"><span class="ico">{{ ic('outils') }}</span><div><b>{{ stats.art_bas }}</b><small>Intrant(s) sous le seuil minimal</small></div><span class="fleche">›</span></a>{% endif %}
 </div>
 
 <div class="section-titre">Activité</div>
@@ -5836,7 +5905,9 @@ onsubmit='return confirm({{ ("Supprimer définitivement « " ~ v.nom ~ " » ?" ~
 </table>{% endblock %}"""
 
 LOTS = """{% extends 'base.html' %}{% block content %}
-<h1>Vaccin</h1>
+<h1>Stock vaccin</h1>
+<div class="onglets no-print"><a href="{{ url_for('lots') }}" class="actif">Stock vaccin</a>{% if droits.articles_voir %}<a href="{{ url_for('articles') }}">Stock intrant</a>{% endif %}</div>
+{% if peut_gerer and a_placer %}<div class="flash warning"><span>{{ a_placer }} lot(s) en stock n'ont pas encore de nouvel emplacement. Ouvrez « Détail » sur chaque lot, puis utilisez « Changer l'emplacement ».</span></div>{% endif %}
 {% if droits.vaccins_voir %}<p><a href="{{ url_for('vaccins') }}">{{ ic('livre') }} Catalogue des vaccins et prix unitaires</a></p>{% endif %}
 {% if peut_gerer %}<form class="card" method="post" enctype="multipart/form-data">
 <label>Nom du vaccin<input name="vaccin_nom" id="lot-vaccin" list="liste-vaccins" required maxlength="120" autocomplete="off" placeholder="Taper ou choisir le vaccin"></label>
@@ -5844,15 +5915,14 @@ LOTS = """{% extends 'base.html' %}{% block content %}
 <label>N° de lot<input name="numero_lot" required maxlength="60"></label>
 <label>Quantité reçue<input name="quantite" type="number" min="1" required></label>
 <label>Provenance<select name="provenance" required><option value="">— Choisir —</option>{% for x in fournisseurs %}<option value="{{ x.nom }}">{{ x.nom }}</option>{% endfor %}</select></label>
-<label>Emplacement<select name="emplacement_id" required><option value="">— Choisir —</option>{% for x in emplacements %}<option value="{{ x.id }}">{{ x.nom }}</option>{% endfor %}</select></label>
+<label>Emplacement<select name="emplacement_id" required><option value="">— Choisir —</option>{% for titre, g in grouper_emplacements(emplacements) %}<optgroup label="{{ titre }}">{% for x in g %}<option value="{{ x.id }}">{{ x.nom }}</option>{% endfor %}</optgroup>{% endfor %}</select></label>
 <label>Date de fabrication<input name="date_fabrication" type="date" required></label>
 <label>Date de péremption<input name="date_peremption" type="date" required></label>
 <label>Prix unitaire ({{ devise }})<input name="prix_unitaire" id="lot-prix" type="text" inputmode="decimal" placeholder="Rempli automatiquement"></label>
 <div id="lot-nouveau" style="display:none">
 <label>Nouveau vaccin : type<select name="type"><option value="">— Choisir —</option>{% for t in types_vaccin %}<option>{{ t }}</option>{% endfor %}</select></label>
 <label>Seuil minimal d'alerte<input name="seuil_min" type="number" min="0" value="0"></label></div>
-<label>Fiche de fabrication (facultatif)<input type="file" name="fiche_fichier" accept=".pdf,.doc,.docx,.xls,.xlsx,.png,.jpg,.jpeg"></label>
-<label>Bon de livraison (facultatif)<input type="file" name="bl_fichier" accept=".pdf,.doc,.docx,.xls,.xlsx,.png,.jpg,.jpeg"></label>
+<label>Fiche de fabrication (LIAS) (facultatif)<input type="file" name="fiche_fichier" accept=".pdf,.doc,.docx,.xls,.xlsx,.png,.jpg,.jpeg"></label>
 <button>Enregistrer la réception</button></form>
 <script>
 (function(){
@@ -5874,7 +5944,7 @@ LOTS = """{% extends 'base.html' %}{% block content %}
 <select name="statut"><option value="">Tous les statuts</option>{% for s in STATUTS_LOT %}<option {% if flt.statut == s %}selected{% endif %}>{{ s }}</option>{% endfor %}</select>
 <select name="delai"><option value="">Toutes péremptions</option>
 <option value="perimes" {% if flt.delai == 'perimes' %}selected{% endif %}>Déjà périmés</option>
-<option value="30" {% if flt.delai == '30' %}selected{% endif %}>Expirent sous 30 j</option>
+<option value="6mois" {% if flt.delai == '6mois' %}selected{% endif %}>Expirent sous 6 mois</option>
 <option value="60" {% if flt.delai == '60' %}selected{% endif %}>Expirent sous 60 j</option>
 <option value="90" {% if flt.delai == '90' %}selected{% endif %}>Expirent sous 90 j</option></select>
 <label>Péremption du<input type="date" name="du" value="{{ flt.du }}"></label>
@@ -5887,7 +5957,7 @@ LOTS = """{% extends 'base.html' %}{% block content %}
 <th>Emplacement</th><th>Témoins</th><th>Détruites</th><th>Statut</th><th></th></tr>
 {% for l in lots %}<tr><td>{{ l.vaccin_nom }}</td><td>{{ l.numero_lot }}</td><td>{{ l.recu }}</td><td><b>{{ l.stock }}</b></td>
 <td>{{ l.fournisseur_nom or '' }}</td><td>{{ l.date_fabrication }}</td><td>{{ l.date_peremption }}</td>
-<td>{% if l.jours < 0 %}<span class="badge b-périmé">périmé</span>{% elif l.jours <= 30 %}<span class="badge b-quarantaine">{{ l.jours }} j</span>{% else %}{{ l.jours }}{% endif %}</td>
+<td>{% if l.jours < 0 %}<span class="badge b-périmé">périmé</span>{% elif l.jours <= jours_6_mois() %}<span class="badge b-quarantaine">{{ l.jours }} j</span>{% else %}{{ l.jours }}{% endif %}</td>
 <td>{{ l.emplacement_nom or '' }}</td><td>{{ l.temoins }}</td><td>{{ l.detruites }}</td>
 <td><span class="badge b-{{ l|statut_lot }}">{{ l|statut_lot }}</span></td>
 <td><a href="{{ url_for('lot_detail', lot_id=l.id) }}">Détail</a></td></tr>
@@ -5904,6 +5974,9 @@ Statut : <span class="badge b-{{ lot|statut_lot }}">{{ lot|statut_lot }}</span><
 <label>Changer l'état du lot<select name="statut">{% for s in STATUTS %}
 <option {% if s == lot.statut %}selected{% endif %}>{{ s }}</option>{% endfor %}</select></label>
 <button>Mettre à jour</button></form>
+<form class="card" method="post" action="{{ url_for('lot_emplacement', lot_id=lot.id) }}">
+<label>Changer l'emplacement<select name="emplacement_id" required><option value="">— Choisir —</option>{% for titre, g in grouper_emplacements(emplacements) %}<optgroup label="{{ titre }}">{% for x in g %}<option value="{{ x.id }}" {% if x.id == lot.emplacement_id %}selected{% endif %}>{{ x.nom }}</option>{% endfor %}</optgroup>{% endfor %}</select></label>
+<button>Enregistrer l'emplacement</button></form>
 <h2>Témoins et destructions</h2>
 <form class="card" method="post" action="{{ url_for('lot_temoins', lot_id=lot.id) }}">
 <label>Témoins à mettre de côté<input name="quantite" type="number" min="1" max="{{ lot.stock }}" required></label>
@@ -5919,7 +5992,7 @@ onsubmit="return confirm('Enregistrer cette destruction ? Les doses seront retir
 onsubmit='return confirm({{ ("Supprimer définitivement le lot " ~ lot.numero_lot ~ " et ses " ~ mouvements|length ~ " mouvement(s) ? Action irréversible.")|tojson }})'><button class="danger">{{ ic('poubelle') }} Supprimer ce lot</button></form>
 {% else %}<p><small>Ce lot a déjà été vendu : il ne peut pas être supprimé (changez son statut si nécessaire).</small></p>{% endif %}{% endif %}
 {% if droits.pj_fournisseur_voir %}{% from 'pieces.html' import bloc_pieces %}
-<h2>Documents (fiche de fabrication, bon de livraison)</h2>
+<h2>Documents (fiche de fabrication LIAS…)</h2>
 {{ bloc_pieces('lot', lot.id, pieces, droits.pj_fournisseur_gerer, droits.pj_fournisseur_gerer or droits.supprimer, types_pj, TYPES_DOC) }}{% endif %}
 <h2>Traçabilité : clients livrés</h2>
 <table><tr><th>Client</th><th>Téléphone</th><th>Date</th><th>Quantité</th></tr>
@@ -5931,22 +6004,41 @@ onsubmit='return confirm({{ ("Supprimer définitivement le lot " ~ lot.numero_lo
 <td>{{ m.motif }}</td><td>{{ m.username }}</td></tr>{% endfor %}</table>{% endblock %}"""
 
 MOUVEMENTS = """{% extends 'base.html' %}{% block content %}
-<h1>Entrées / sorties de stock</h1>
-{% if droits.mouvements_saisir %}<form class="card" method="post">
-<label>Lot<select name="lot_id">{% for l in lots %}<option value="{{ l.id }}">{{ l.vaccin_nom }} · {{ l.numero_lot }} (stock {{ l.stock }}{% if l.reserve %}, dont {{ l.reserve }} réservé(s){% endif %})</option>{% endfor %}</select></label>
-<label>Type<select name="type" id="mv-type"><option value="ENTREE">Entrée</option><option value="SORTIE">Sortie</option></select></label>
+<h1>Entrées / sorties (intrants)</h1>
+{% if droits.articles_mouvements %}{% if intrants %}<form class="card" method="post" enctype="multipart/form-data">
+<label>Intrant<select name="article_id" required><option value="">— Choisir —</option>{% for a in intrants %}<option value="{{ a.id }}">{{ a.nom }} (stock : {{ a.stock }} {{ a.unite_nom }})</option>{% endfor %}</select></label>
+<label>Type<select name="nature" id="mv-nature"><option value="ENTREE">Entrée</option><option value="SORTIE">Sortie</option></select></label>
 <label>Quantité<input name="quantite" type="number" min="1" required></label>
-<label>Motif<select name="motif" id="mv-motif" required></select></label>
+<label>Motif (obligatoire pour une sortie)<input name="motif" id="mv-motif" maxlength="200"></label>
+{% if droits.pj_fournisseur_gerer %}<label>Facture fournisseur (facultatif)<input type="file" name="facture_fichier" accept=".pdf,.doc,.docx,.xls,.xlsx,.png,.jpg,.jpeg"></label>{% endif %}
 <button>Enregistrer</button></form>
 <script>
 (function(){
-  var motifs={ENTREE:{{ MOTIFS_ENTREE|tojson }},SORTIE:{{ MOTIFS_SORTIE|tojson }}},
-      t=document.getElementById('mv-type'), m=document.getElementById('mv-motif');
-  function maj(){m.innerHTML='';motifs[t.value].forEach(function(x){var o=document.createElement('option');o.textContent=x;m.appendChild(o);});}
-  t.addEventListener('change',maj);maj();
+  var n=document.getElementById('mv-nature'), m=document.getElementById('mv-motif');
+  function maj(){m.required=n.value==='SORTIE';}
+  n.addEventListener('change',maj);maj();
 })();
-</script>{% endif %}
-<h2 id="reservations">Réservations</h2>
+</script>{% else %}<p class="compte">Aucun intrant pour le moment. <a href="{{ url_for('articles') }}">Ajoutez-en un dans Stock intrant</a> pour saisir une entrée ou une sortie.</p>{% endif %}{% endif %}
+<h2>Historique</h2>
+<form class="filtres" method="get" action="{{ url_for('mouvements') }}">
+<input class="grand" name="q" value="{{ flt.q }}" placeholder="Intrant, motif, utilisateur…">
+<select name="type"><option value="">Entrées et sorties</option>
+<option value="ENTREE" {% if flt.type == 'ENTREE' %}selected{% endif %}>Entrées</option>
+<option value="SORTIE" {% if flt.type == 'SORTIE' %}selected{% endif %}>Sorties</option></select>
+<select name="article_id"><option value="">Tous les intrants</option>{% for a in intrants_tous %}<option value="{{ a.id }}" {% if flt.article_id == a.id|string %}selected{% endif %}>{{ a.nom }}</option>{% endfor %}</select>
+<label>Du<input type="date" name="du" value="{{ flt.du }}"></label>
+<label>Au<input type="date" name="au" value="{{ flt.au }}"></label>
+<button>Filtrer</button><a class="lien-reset" href="{{ url_for('mouvements') }}">Réinitialiser</a></form>
+<p class="compte">{{ total }} mouvement(s){% if total > 200 %} · les 200 plus récents sont affichés (l'export contient tout){% endif %}{% if fq %} · filtres actifs{% endif %}
+&nbsp;<a class="btn-export" href="{{ url_for('export_mouvements', **fq) }}">{{ ic('telecharger') }} Exporter en Excel</a></p>
+<table><tr><th>Date</th><th>Intrant</th><th>Type</th><th class="num">Quantité</th><th>Motif</th><th>Utilisateur</th></tr>
+{% for m in mouvements %}<tr><td>{{ m.date|replace('T', ' ') }}</td><td><a href="{{ url_for('article_detail', aid=m.article_id) }}">{{ m.article_nom }}</a></td>
+<td>{{ NATURES.get(m.nature, m.nature) }}</td><td class="num">{{ '+' if m.delta > 0 }}{{ m.delta }} {{ m.unite_nom }}</td><td>{{ m.motif or '' }}</td><td>{{ m.username or '' }}</td></tr>
+{% else %}<tr><td colspan="6">Aucun mouvement ne correspond à la recherche.</td></tr>{% endfor %}
+</table>{% endblock %}"""
+
+RESERVATIONS = """{% extends 'base.html' %}{% block content %}
+<h1>Réservations de vaccins</h1>
 <p><small>Réserver des doses pour une structure : elles ne sont plus proposées aux autres clients à la vente ni à la livraison.
 La vente au client concerné utilise sa réservation. Seul le CSA peut réserver ou annuler une réservation.</small></p>
 {% if droits.reservations_gerer %}<form class="card" method="post" action="{{ url_for('mouvement_reservation') }}">
@@ -5958,27 +6050,7 @@ La vente au client concerné utilise sa réservation. Seul le CSA peut réserver
 <table><tr><th>Date</th><th>Vaccin</th><th>N° de lot</th><th>Client / structure</th><th>Qté réservée</th><th>Note</th><th>Par</th>{% if droits.reservations_gerer %}<th></th>{% endif %}</tr>
 {% for r in reservations %}<tr><td>{{ r.date|replace('T', ' ') }}</td><td>{{ r.vaccin_nom }}</td><td>{{ r.numero_lot }}</td><td>{{ r.client }}</td><td>{{ r.quantite }}</td><td>{{ r.note or '' }}</td><td>{{ r.username or '' }}</td>
 {% if droits.reservations_gerer %}<td><form method="post" action="{{ url_for('mouvement_reservation_annuler', rid=r.id) }}" class="en-ligne" onsubmit="return confirm('Annuler cette réservation ?')"><button class="petit danger">Annuler</button></form></td>{% endif %}</tr>
-{% else %}<tr><td colspan="8">Aucune réservation en cours.</td></tr>{% endfor %}</table>
-<h2>Mouvements</h2>
-<form class="filtres" method="get" action="{{ url_for('mouvements') }}">
-<input class="grand" name="q" value="{{ flt.q }}" placeholder="Vaccin, lot, motif, utilisateur…">
-<select name="type"><option value="">Entrées et sorties</option>
-<option value="ENTREE" {% if flt.type == 'ENTREE' %}selected{% endif %}>Entrées</option>
-<option value="SORTIE" {% if flt.type == 'SORTIE' %}selected{% endif %}>Sorties</option></select>
-<select name="nature"><option value="">Tous les motifs</option>
-<option value="DETRUIT" {% if flt.nature == 'DETRUIT' %}selected{% endif %}>Destructions</option>
-<option value="TEMOIN" {% if flt.nature == 'TEMOIN' %}selected{% endif %}>Témoins</option></select>
-<select name="vaccin_id"><option value="">Tous les vaccins</option>{% for v in vaccins %}<option value="{{ v.id }}" {% if flt.vaccin_id == v.id|string %}selected{% endif %}>{{ v.nom }}</option>{% endfor %}</select>
-<label>Du<input type="date" name="du" value="{{ flt.du }}"></label>
-<label>Au<input type="date" name="au" value="{{ flt.au }}"></label>
-<button>Filtrer</button><a class="lien-reset" href="{{ url_for('mouvements') }}">Réinitialiser</a></form>
-<p class="compte">{{ total }} mouvement(s){% if total > 200 %} · les 200 plus récents sont affichés (l'export contient tout){% endif %}{% if fq %} · filtres actifs{% endif %}
-&nbsp;<a class="btn-export" href="{{ url_for('export_mouvements', **fq) }}">{{ ic('telecharger') }} Exporter en Excel</a></p>
-<table><tr><th>Date</th><th>Vaccin</th><th>Lot</th><th>Type</th><th>Qté</th><th>Motif</th><th>Utilisateur</th></tr>
-{% for m in mouvements %}<tr><td>{{ m.date }}</td><td>{{ m.vaccin_nom }}</td><td>{{ m.numero_lot }}</td>
-<td>{{ m.type|type_mvt(m.nature) }}</td><td>{{ m.quantite }}</td><td>{{ m.motif }}</td><td>{{ m.username }}</td></tr>
-{% else %}<tr><td colspan="7">Aucun mouvement ne correspond à la recherche.</td></tr>{% endfor %}
-</table>{% endblock %}"""
+{% else %}<tr><td colspan="8">Aucune réservation en cours.</td></tr>{% endfor %}</table>{% endblock %}"""
 
 CLIENTS = """{% extends 'base.html' %}{% block content %}
 <h1>Clients</h1>
@@ -6385,8 +6457,28 @@ MESSAGES = """{% extends 'base.html' %}{% block content %}
 <table><tr><th>Date</th><th>À</th><th>Sujet</th></tr>
 {% for m in envoyes %}<tr><td>{{ m.date }}</td><td>{{ m.a }}</td><td>{{ m.sujet }}</td></tr>{% endfor %}</table>{% endblock %}"""
 
+INVENTAIRE_STOCK = """{% extends 'base.html' %}{% block content %}
+<h1>Inventaire du stock de vaccins</h1>
+<div class="onglets no-print"><a href="{{ url_for('inventaire_stock') }}" class="actif">Tableau d'inventaire</a><a href="{{ url_for('inventaires') }}">Comptages</a></div>
+<p class="compte">Situation au {{ date_jour|date_fr }} · valeur = stock disponible × prix unitaire du catalogue
+<span class="no-print">&nbsp;<a class="btn-export" href="{{ url_for('export_inventaire_stock') }}">{{ ic('telecharger') }} Exporter en Excel</a>
+<button type="button" class="petit" onclick="window.print()">{{ ic('imprimante') }} Imprimer</button></span></p>
+{% if exclues %}<div class="flash warning"><span>{{ exclues|nombre }} dose(s) périmées ou dans un lot non conforme ne sont pas comptées.</span></div>{% endif %}
+<div class="cartes">
+<div class="carte c-vert"><span class="ico">{{ ic('seringue') }}</span><div><b>{{ stock|nombre }}</b><small>Doses disponibles (réservées comprises)</small></div></div>
+<div class="carte c-bleu"><span class="ico">{{ ic('billets') }}</span><div><b>{{ valeur|nombre }}</b><small>Valeur du stock ({{ devise }})</small></div></div>
+{% for t, x in types.items() %}<div class="carte c-vert"><span class="ico">{{ ic('fiole') }}</span><div><b>{{ x.stock|nombre }}</b><small>Doses · type {{ t }} · {{ x.valeur|nombre }} {{ devise }}</small></div></div>{% endfor %}
+</div>
+<table><tr><th>Vaccin</th><th>Type de vaccin</th><th class="num">Stock disponible</th><th class="num">Valeur ({{ devise }})</th></tr>
+{% for l in lignes %}<tr><td><b>{{ l.vaccin }}</b></td><td>{{ l.type }}</td><td class="num">{{ l.stock|nombre }}</td>
+<td class="num">{% if l.stock and not l.prix %}<span class="badge b-quarantaine">prix à renseigner</span>{% else %}{{ l.valeur|nombre }}{% endif %}</td></tr>
+{% else %}<tr><td colspan="4">Aucun vaccin au catalogue.</td></tr>{% endfor %}
+{% if lignes %}<tr><td colspan="2"><b>TOTAL</b></td><td class="num"><b>{{ stock|nombre }}</b></td><td class="num"><b>{{ valeur|nombre }}</b></td></tr>{% endif %}</table>
+{% endblock %}"""
+
 INVENTAIRES = """{% extends 'base.html' %}{% block content %}
-<h1>Inventaires</h1>
+<h1>Comptages d'inventaire</h1>
+<div class="onglets no-print"><a href="{{ url_for('inventaire_stock') }}">Tableau d'inventaire</a><a href="{{ url_for('inventaires') }}" class="actif">Comptages</a></div>
 {% if droits.inventaire_compter %}<form method="post" action="{{ url_for('inventaire_nouveau') }}"><button>Démarrer un nouvel inventaire</button></form>{% endif %}
 <h2>Historique</h2><input class="recherche" data-filtre="t-inv" placeholder="Rechercher un inventaire…">
 <table id="t-inv"><tr><th>N°</th><th>Date</th><th>Responsable</th><th>État</th><th></th></tr>
@@ -6550,17 +6642,19 @@ REF_EDIT = """{% extends 'base.html' %}{% block content %}
 {% endblock %}"""
 
 ARTICLES = """{% extends 'base.html' %}{% block content %}
-<h1>Articles (stock général)</h1>
+<h1>Stock intrant</h1>
+<div class="onglets no-print"><a href="{{ url_for('lots') }}">Stock vaccin</a>{% if droits.articles_voir %}<a href="{{ url_for('articles') }}" class="actif">Stock intrant</a>{% endif %}</div>
+{% if droits.mouvements_voir %}<p><a href="{{ url_for('mouvements') }}">{{ ic('echange') }} Entrées / sorties des intrants</a></p>{% endif %}
 {% if droits.articles_gerer %}<form class="card" method="post" action="{{ url_for('articles') }}">
 <label>Nom<input name="nom" required maxlength="120"></label>
 <label>Référence<input name="reference" maxlength="60"></label>
-<label>Catégorie<select name="categorie_id" required><option value="">—</option>{% for x in categories %}<option value="{{ x.id }}">{{ x.nom }}</option>{% endfor %}</select></label>
+<label>Catégorie<select name="categorie_id" required><option value="">—</option>{% for x in categories if x.nom|lower != 'vaccins' %}<option value="{{ x.id }}" {% if x.nom|lower == 'intrants' %}selected{% endif %}>{{ x.nom }}</option>{% endfor %}</select></label>
 <label>Unité<select name="unite_id" required><option value="">—</option>{% for x in unites %}<option value="{{ x.id }}">{{ x.nom }}</option>{% endfor %}</select></label>
 <label>Fournisseur<select name="fournisseur_id" ><option value="">—</option>{% for x in fournisseurs %}<option value="{{ x.id }}">{{ x.nom }}</option>{% endfor %}</select></label>
-<label>Emplacement<select name="emplacement_id" ><option value="">—</option>{% for x in emplacements %}<option value="{{ x.id }}">{{ x.nom }}</option>{% endfor %}</select></label>
+<label>Emplacement<select name="emplacement_id" ><option value="">—</option>{% for titre, g in grouper_emplacements(emplacements) %}<optgroup label="{{ titre }}">{% for x in g %}<option value="{{ x.id }}">{{ x.nom }}</option>{% endfor %}</optgroup>{% endfor %}</select></label>
 <label>Seuil minimal<input name="seuil_min" type="number" min="0" value="0"></label>
 <label>Stock initial (facultatif)<input name="stock_initial" type="number" min="0"></label>
-<button>Ajouter l'article</button>
+<button>Ajouter l'intrant</button>
 <p style="grid-column:1/-1;margin:0"><small>Il manque une catégorie, une unité, un fournisseur ou un emplacement ? Ajoutez-le dans les
 <a href="{{ url_for('referentiels') }}">Référentiels</a>.</small></p></form>{% endif %}
 <h2>Liste</h2>
@@ -6568,23 +6662,23 @@ ARTICLES = """{% extends 'base.html' %}{% block content %}
 <input class="grand" name="q" value="{{ flt.q }}" placeholder="Nom ou référence…">
 <select name="categorie_id"><option value="">Toutes les catégories</option>{% for x in categories %}<option value="{{ x.id }}" {% if flt.categorie_id == x.id|string %}selected{% endif %}>{{ x.nom }}</option>{% endfor %}</select>
 <select name="fournisseur_id"><option value="">Tous les fournisseurs</option>{% for x in fournisseurs %}<option value="{{ x.id }}" {% if flt.fournisseur_id == x.id|string %}selected{% endif %}>{{ x.nom }}</option>{% endfor %}</select>
-<select name="emplacement_id"><option value="">Tous les emplacements</option>{% for x in emplacements %}<option value="{{ x.id }}" {% if flt.emplacement_id == x.id|string %}selected{% endif %}>{{ x.nom }}</option>{% endfor %}</select>
+<select name="emplacement_id"><option value="">Tous les emplacements</option>{% for titre, g in grouper_emplacements(emplacements) %}<optgroup label="{{ titre }}">{% for x in g %}<option value="{{ x.id }}" {% if flt.emplacement_id == x.id|string %}selected{% endif %}>{{ x.nom }}</option>{% endfor %}</optgroup>{% endfor %}</select>
 <select name="etat"><option value="">Tous les états</option><option value="bas" {% if flt.etat == 'bas' %}selected{% endif %}>Stock bas seulement</option></select>
 <label class="case"><input type="checkbox" name="archives" value="1" {% if flt.archives == '1' %}checked{% endif %}> Inclure les archivés</label>
 <button>Filtrer</button><a class="lien-reset" href="{{ url_for('articles') }}">Réinitialiser</a></form>
-<p class="compte">{{ articles|length }} article(s){% if fq %} · filtres actifs{% endif %}
+<p class="compte">{{ articles|length }} intrant(s){% if fq %} · filtres actifs{% endif %}
 &nbsp;<a class="btn-export" href="{{ url_for('export_articles', **fq) }}">{{ ic('telecharger') }} Exporter en Excel</a></p>
-<table><tr><th>Article</th><th>Catégorie</th><th>Unité</th><th>Fournisseur</th><th>Emplacement</th><th>Stock</th><th>Seuil</th><th>État</th></tr>
+<table><tr><th>Intrant</th><th>Catégorie</th><th>Unité</th><th>Fournisseur</th><th>Emplacement</th><th>Stock</th><th>Seuil</th><th>État</th></tr>
 {% for a in articles %}<tr><td><a href="{{ url_for('article_detail', aid=a.id) }}">{{ a.nom }}</a>{% if a.reference %}<br><small>Réf. {{ a.reference }}</small>{% endif %}</td>
 <td>{{ a.categorie_nom }}</td><td>{{ a.unite_nom }}</td><td>{{ a.fournisseur_nom or '' }}</td><td>{{ a.emplacement_nom or '' }}</td>
 <td><b>{{ a.stock }}</b></td><td>{{ a.seuil_min }}</td>
 <td>{% if not a.actif %}<span class="badge b-quarantaine">Archivé</span>{% elif a.stock < a.seuil_min %}<span class="badge b-périmé">Stock bas</span>{% else %}<span class="badge b-conforme">OK</span>{% endif %}</td></tr>
-{% else %}<tr><td colspan="8">Aucun article ne correspond.</td></tr>{% endfor %}
+{% else %}<tr><td colspan="8">Aucun intrant ne correspond.</td></tr>{% endfor %}
 </table>{% endblock %}"""
 
 ARTICLE = """{% extends 'base.html' %}{% block content %}
 <h1>{{ a.nom }}{% if not a.actif %} <span class="badge b-quarantaine">Archivé</span>{% endif %}</h1>
-<p><a href="{{ url_for('articles') }}">{{ ic('gauche') }} Articles</a></p>
+<p><a href="{{ url_for('articles') }}">{{ ic('gauche') }} Stock intrant</a> · <a href="{{ url_for('mouvements') }}">Entrées / sorties</a></p>
 <div class="cartes">
 <div class="carte {{ 'c-rouge' if a.stock < a.seuil_min else 'c-vert' }}"><span class="ico">{{ ic('outils') }}</span><div><b>{{ a.stock }}</b><small>{{ a.unite_nom }} en stock</small></div></div>
 <div class="carte c-bleu"><span class="ico">{{ ic('baisse') }}</span><div><b>{{ a.seuil_min }}</b><small>Seuil minimal{% if a.stock < a.seuil_min %} · <em>stock bas</em>{% endif %}</small></div></div>
@@ -6595,8 +6689,7 @@ ARTICLE = """{% extends 'base.html' %}{% block content %}
 <label>Quantité<input name="quantite" type="number" min="1" required></label>
 <label>Sens (ajustement seulement)<select name="sens"><option value="+">+ (ajouter)</option><option value="-">− (retirer)</option></select></label>
 <label>Motif (obligatoire pour sortie et ajustement)<input name="motif" maxlength="200"></label>
-{% if droits.pj_fournisseur_gerer %}<label>Facture fournisseur (facultatif)<input type="file" name="facture_fichier" accept=".pdf,.doc,.docx,.xls,.xlsx,.png,.jpg,.jpeg"></label>
-<label>Bon de livraison fournisseur (facultatif)<input type="file" name="bl_fichier" accept=".pdf,.doc,.docx,.xls,.xlsx,.png,.jpg,.jpeg"></label>{% endif %}
+{% if droits.pj_fournisseur_gerer %}<label>Facture fournisseur (facultatif)<input type="file" name="facture_fichier" accept=".pdf,.doc,.docx,.xls,.xlsx,.png,.jpg,.jpeg"></label>{% endif %}
 <button>Enregistrer</button></form>{% endif %}
 <h2>Informations</h2>
 {% if droits.articles_gerer %}<form class="card" method="post">
@@ -6605,7 +6698,7 @@ ARTICLE = """{% extends 'base.html' %}{% block content %}
 <label>Catégorie<select name="categorie_id" required>{% for x in categories %}<option value="{{ x.id }}" {% if x.id == a.categorie_id %}selected{% endif %}>{{ x.nom }}</option>{% endfor %}</select></label>
 <label>Unité<select name="unite_id" required>{% for x in unites %}<option value="{{ x.id }}" {% if x.id == a.unite_id %}selected{% endif %}>{{ x.nom }}</option>{% endfor %}</select></label>
 <label>Fournisseur<select name="fournisseur_id"><option value="">—</option>{% for x in fournisseurs %}<option value="{{ x.id }}" {% if x.id == a.fournisseur_id %}selected{% endif %}>{{ x.nom }}</option>{% endfor %}</select></label>
-<label>Emplacement<select name="emplacement_id"><option value="">—</option>{% for x in emplacements %}<option value="{{ x.id }}" {% if x.id == a.emplacement_id %}selected{% endif %}>{{ x.nom }}</option>{% endfor %}</select></label>
+<label>Emplacement<select name="emplacement_id"><option value="">—</option>{% for titre, g in grouper_emplacements(emplacements) %}<optgroup label="{{ titre }}">{% for x in g %}<option value="{{ x.id }}" {% if x.id == a.emplacement_id %}selected{% endif %}>{{ x.nom }}</option>{% endfor %}</optgroup>{% endfor %}</select></label>
 <label>Seuil minimal<input name="seuil_min" type="number" min="0" value="{{ a.seuil_min }}"></label>
 <label>Description<input name="description" maxlength="300" value="{{ a.description or '' }}"></label>
 <button>Enregistrer les modifications</button></form>
@@ -6649,7 +6742,7 @@ Doses par flacon : <b>{{ v.doses_par_flacon }}</b> · Prix unitaire : <b>{{ v.pr
 <h2>Lots de ce vaccin</h2>
 <table><tr><th>N° lot</th><th>Péremption</th><th>Jours</th><th>Disponible</th><th>Témoins</th><th>Détruites</th><th>Statut</th></tr>
 {% for l in lots %}<tr><td><a href="{{ url_for('lot_detail', lot_id=l.id) }}">{{ l.numero_lot }}</a></td><td>{{ l.date_peremption }}</td>
-<td>{% if l.jours < 0 %}<span class="badge b-périmé">périmé</span>{% elif l.jours <= 30 %}<span class="badge b-quarantaine">{{ l.jours }} j</span>{% else %}{{ l.jours }}{% endif %}</td>
+<td>{% if l.jours < 0 %}<span class="badge b-périmé">périmé</span>{% elif l.jours <= jours_6_mois() %}<span class="badge b-quarantaine">{{ l.jours }} j</span>{% else %}{{ l.jours }}{% endif %}</td>
 <td>{{ l.stock }}</td><td>{{ l.temoins }}</td><td>{{ l.detruites }}</td><td><span class="badge b-{{ l.statut }}">{{ l.statut }}</span></td></tr>
 {% else %}<tr><td colspan="7">Aucun lot pour ce vaccin.</td></tr>{% endfor %}</table>
 <h2>Fiches techniques</h2>
@@ -7002,7 +7095,7 @@ app.jinja_loader = DictLoader({
     "donnees_essai.html": DONNEES_ESSAI, "ventes_inventaire.html": VENTES_INVENTAIRE, "encaissement_factures.html": ENCAISSEMENT_FACTURES,
     "bordereaux.html": BORDEREAUX, "bordereau_nouveau.html": BORDEREAU_NOUVEAU, "bordereau.html": BORDEREAU,
     "ventes.html": VENTES, "caisse.html": CAISSE, "vente_detail.html": VENTE_DETAIL, "facture_vente.html": FACTURE_VENTE, "messages.html": MESSAGES,
-    "mot_de_passe.html": MOTDEPASSE, "inventaires.html": INVENTAIRES, "inventaire.html": INVENTAIRE, "audit.html": AUDIT, "utilisateurs.html": UTILISATEURS, "vente_bon.html": VENTE_BON, "referentiels.html": REF_HUB, "email_parametres.html": EMAIL_PARAMETRES, "mon_compte.html": MON_COMPTE, "rapports.html": RAPPORTS, "pieces.html": PIECES, "commandes.html": COMMANDES, "factures.html": FACTURES, "facture.html": FACTURE, "livraison.html": LIVRAISON,
+    "mot_de_passe.html": MOTDEPASSE, "inventaire_stock.html": INVENTAIRE_STOCK, "reservations.html": RESERVATIONS, "inventaires.html": INVENTAIRES, "inventaire.html": INVENTAIRE, "audit.html": AUDIT, "utilisateurs.html": UTILISATEURS, "vente_bon.html": VENTE_BON, "referentiels.html": REF_HUB, "email_parametres.html": EMAIL_PARAMETRES, "mon_compte.html": MON_COMPTE, "rapports.html": RAPPORTS, "pieces.html": PIECES, "commandes.html": COMMANDES, "factures.html": FACTURES, "facture.html": FACTURE, "livraison.html": LIVRAISON,
     "commande_form.html": COMMANDE_FORM, "commande.html": COMMANDE, "client_fiche.html": CLIENT_FICHE, "vaccin.html": VACCIN, "articles.html": ARTICLES, "article.html": ARTICLE,
     "ref_liste.html": REF_LISTE, "ref_edit.html": REF_EDIT,
 })
