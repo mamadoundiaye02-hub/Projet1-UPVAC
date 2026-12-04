@@ -677,7 +677,7 @@ RUBRIQUES = (("index", "accueil", "Pilotage", "Tableau de bord"), ("rapport", "g
              ("article", "outils", "Stock", "Stock intrant"), ("caisse", "panier", "Vente", "Caisse"),
              ("commande", "recu", "Vente", "Commandes"), ("ventes_inventaire", "inventaire", "Vente", "Inventaire des ventes"),
              ("vente", "billets", "Vente", "Ventes"), ("encaissement", "recu", "Vente", "Factures de vente"),
-             ("bordereau", "billets", "Vente", "Bordereaux de versement"),
+             ("bordereau", "billets", "Caisse", "Bordereaux de versement"),
              ("facture", "fichier", "Vente", "Factures"), ("client", "utilisateurs", "Vente", "Clients"),
              ("message", "mail", "Communication", "Messagerie"), ("referentiel", "dossier", "Administration", "Référentiels"),
              ("ref_", "dossier", "Administration", "Référentiels"), ("utilisateur", "bouclier", "Administration", "Utilisateurs"),
@@ -5697,15 +5697,18 @@ html[data-theme=sombre] .theme-btn,html[data-theme=sombre] .flash .fermer,html[d
 {% if droits.inventaire_voir %}{{ lien(url_for('inventaire_stock'), ep.startswith('inventaire'), 'inventaire', 'Inventaire') }}{% endif %}
 {% endcall %}{% endif %}
 {% if droits.clients_voir or droits.commandes_voir or droits.ventes_voir or droits.ventes_saisir or droits.factures_voir or droits.factures_vente_voir or droits.bordereaux_voir %}
-{% call groupe('Vente', 'panier', ep.startswith('encaissement') or ep.startswith('bordereau') or ep.startswith('caisse') or ep.startswith('commande') or ep.startswith('vente') or ep.startswith('facture') or ep.startswith('client')) %}
+{% call groupe('Vente', 'panier', ep.startswith('encaissement') or (ep.startswith('bordereau') and not droits.bordereaux_saisir) or ep.startswith('caisse') or ep.startswith('commande') or ep.startswith('vente') or ep.startswith('facture') or ep.startswith('client')) %}
 {% if droits.ventes_saisir %}{{ lien(url_for('caisse'), ep.startswith('caisse'), 'panier', 'Caisse') }}{% endif %}
 {% if droits.commandes_voir %}{{ lien(url_for('commandes'), ep.startswith('commande'), 'recu', 'Commandes') }}{% endif %}
 {% if droits.ventes_voir %}{{ lien(url_for('ventes'), ep.startswith('vente') and ep != 'ventes_inventaire', 'billets', 'Ventes') }}{% endif %}
 {% if droits.factures_vente_voir and not droits.ventes_voir %}{{ lien(url_for('encaissement_factures'), ep.startswith('encaissement') or ep == 'vente_facture', 'recu', 'Factures de vente') }}{% endif %}
 {% if droits.ventes_inventaire_voir %}{{ lien(url_for('ventes_inventaire'), ep == 'ventes_inventaire', 'inventaire', 'Inventaire des ventes') }}{% endif %}
-{% if droits.bordereaux_voir %}{{ lien(url_for('bordereaux'), ep.startswith('bordereau'), 'billets', 'Bordereaux de versement') }}{% endif %}
+{% if droits.bordereaux_voir and not droits.bordereaux_saisir %}{{ lien(url_for('bordereaux'), ep.startswith('bordereau'), 'billets', 'Bordereaux de versement') }}{% endif %}
 {% if droits.factures_voir %}{{ lien(url_for('factures'), ep.startswith('facture'), 'fichier', 'Factures') }}{% endif %}
 {% if droits.clients_voir %}{{ lien(url_for('clients'), ep.startswith('client'), 'utilisateurs', 'Clients') }}{% endif %}
+{% endcall %}{% endif %}
+{% if droits.bordereaux_saisir %}{% call groupe('Caisse', 'billets', ep.startswith('bordereau')) %}
+{{ lien(url_for('bordereaux'), ep.startswith('bordereau'), 'billets', 'Bordereaux de versement') }}
 {% endcall %}{% endif %}
 <div class="groupe{% if ep.startswith('message') %} actif{% endif %}"><a class="groupe-titre" href="{{ url_for('messages') }}">{{ ic('mail') }}<span>Messagerie</span>{% if nb_non_lus %}<span class="pastille-nb">{{ nb_non_lus }}</span>{% endif %}</a></div>
 {% if droits.referentiels_voir or droits.utilisateurs or droits.audit or droits.reinitialiser %}
