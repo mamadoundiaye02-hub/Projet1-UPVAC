@@ -2,6 +2,7 @@
 
 Lancement :  python app.py   puis ouvrir http://127.0.0.1:5000
 """
+import json
 import math
 import os
 import re
@@ -369,6 +370,17 @@ def init_db():
             con.execute("INSERT INTO users(username, password_hash, role, actif, doit_changer_mdp)"
                         " VALUES ('caisse', ?, 'caisse', 1, 1)", (generate_password_hash(MDP_STANDARD),))
         con.execute("INSERT INTO parametres(cle, valeur) VALUES ('init_compte_caisse', '1')")
+    # Site de test en ligne (Render) : la base y repart de zéro à chaque réveil, on y recharge donc la liste
+    # des clients. Ne s'exécute pas sur l'unité centrale (la variable RENDER n'existe que chez Render).
+    fichier_clients = os.path.join(BASE_DIR, "clients_isra.json")
+    if os.environ.get("RENDER") and os.path.exists(fichier_clients) \
+            and not con.execute("SELECT 1 FROM parametres WHERE cle='import_clients_isra'").fetchone():
+        with open(fichier_clients, encoding="utf-8") as f:
+            for cl in json.load(f):
+                if cl.get("nom") and not con.execute("SELECT 1 FROM clients WHERE lower(nom)=lower(?)", (cl["nom"],)).fetchone():
+                    con.execute("INSERT INTO clients(nom, type, telephone, nature, email, adresse) VALUES (?,?,?,?,?,?)",
+                                tuple(cl.get(k) or "" for k in ("nom", "type", "telephone", "nature", "email", "adresse")))
+        con.execute("INSERT INTO parametres(cle, valeur) VALUES ('import_clients_isra', '1')")
     for uid, role in con.execute("SELECT id, role FROM users WHERE code IS NULL ORDER BY id").fetchall():
         con.execute("UPDATE users SET code=? WHERE id=?", (prochain_code(con, role), uid))
     con.commit()
