@@ -2,6 +2,7 @@
 
 Lancement :  python app.py   puis ouvrir http://127.0.0.1:5000
 """
+import hashlib
 import json
 import math
 import os
@@ -555,6 +556,7 @@ DROITS = {
     "inventaire_valider": ("admin",),               # valider = régulariser les écarts dans le stock
     "ventes_voir": LECTURE_VENTES,
     "ventes_saisir": ("responsable_vente", "csa"),        # caisse : vente au comptant / à terme
+    "ventes_valider": ("csa",),                     # validation d'une vente de la caisse avant facture et caisse
     "paiements_saisir": ("responsable_vente", "csa"),     # encaissement des ventes à terme
     "factures_vente_voir": LECTURE_VENTES + ("caisse",),  # factures des ventes de caisse
     "ventes_inventaire_voir": LECTURE_VENTES + ("caisse",),   # doses et montants vendus par vaccin
@@ -1134,10 +1136,11 @@ def index():
     non_lus = query("SELECT COUNT(*) AS n FROM messages WHERE destinataire_id=? AND lu=0",
                     (session["user"]["id"],), one=True)["n"]
     reste_encaisser, nb_retard = creances() if droit("ventes_voir") else (0, 0)
-    if droit("ventes_saisir"):
+    if droit("ventes_saisir") or droit("ventes_valider"):
         n_conf = query("SELECT COUNT(*) AS n FROM ventes WHERE definitive=0", one=True)["n"]
         if n_conf:
-            alertes.append(("warning", f"{n_conf} vente(s) à valider définitivement"))
+            alertes.append(("warning", f"{n_conf} vente(s) à valider par le CSA" if droit("ventes_valider")
+                            else f"{n_conf} vente(s) en attente de validation par le CSA"))
     if nb_retard:
         alertes.append(("danger", f"{nb_retard} vente(s) à terme en retard de paiement"))
     stats = {"a_encaisser": f"{reste_encaisser:,.0f}".replace(",", " "), "nb_retard": nb_retard, "doses": sum(utilisables.values()), "nb_vaccins": len(vaccins),
@@ -4358,6 +4361,15 @@ def charger_vente(vente_id):
             "adresse": v["adresse"] or v["client_adresse"] or ""}
 
 
+def signature_vente(d):
+    """Empreinte du contenu d'une vente : change dès que la vendeuse la corrige."""
+    v = d["v"]
+    contenu = repr((v["client_id"], v["mode"], v["echeance"], v["pays"], v["adresse"],
+                    [(l["vaccin"], l["numero_lot"], l["quantite"], l["prix_unitaire"]) for l in d["lignes"]],
+                    [(p["montant"], p["mode"]) for p in d["paiements"]]))
+    return hashlib.sha256(contenu.encode("utf-8")).hexdigest()[:16]
+
+
 @app.route("/ventes/<int:vente_id>")
 @roles(*DROITS["ventes_voir"])
 def vente_detail(vente_id):
@@ -4365,7 +4377,8 @@ def vente_detail(vente_id):
     if d is None:
         flash("Vente introuvable.", "danger")
         return redirect(url_for("ventes"))
-    return render_template("vente_detail.html", MODES_VENTE=MODES_VENTE, MODES_PAIEMENT=MODES_PAIEMENT, **d)
+    return render_template("vente_detail.html", MODES_VENTE=MODES_VENTE, MODES_PAIEMENT=MODES_PAIEMENT,
+                           signature=signature_vente(d), **d)
 
 
 @app.route("/ventes/<int:vente_id>/facture")
@@ -4392,17 +4405,32 @@ def vente_non_validee(vente_id):
 
 
 @app.route("/ventes/<int:vente_id>/definitive", methods=["POST"])
-@roles(*DROITS["ventes_saisir"])
+@roles(*DROITS["ventes_valider"])
 def vente_definitive(vente_id):
     con = db()
-    n = con.execute("UPDATE ventes SET definitive=1, definitive_le=? WHERE id=? AND definitive=0",
-                    (now(), vente_id)).rowcount
-    con.commit()
-    if not n:
-        flash("Cette vente est introuvable ou déjà définitive.", "warning")
-        return redirect(url_for("ventes"))
-    audit(f"Vente n°{vente_id:07d} validée définitivement (bon de sortie BS-{vente_id:05d})")
-    flash("Vente définitive. Le bon de sortie est généré : vous pouvez l'imprimer.", "success")
+    con.execute("BEGIN IMMEDIATE")   # personne ne peut corriger la vente entre la vérification et la validation
+    try:
+        d = charger_vente(vente_id)
+        if d is None or d["v"]["definitive"]:
+            con.rollback()
+            flash("Cette vente est introuvable ou déjà validée.", "warning")
+            return redirect(url_for("ventes"))
+        if request.form.get("signature") != signature_vente(d):
+            con.rollback()
+            flash("La vendeuse a modifié cette vente pendant que vous la consultiez : rien n'a été validé. "
+                  "Vérifiez la nouvelle version ci-dessous, puis validez-la.", "warning")
+            return redirect(url_for("vente_detail", vente_id=vente_id))
+        con.execute("UPDATE ventes SET definitive=1, definitive_le=? WHERE id=? AND definitive=0", (now(), vente_id))
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
+    audit(f"Vente n°{vente_id:07d} validée par le CSA (bon de sortie BS-{vente_id:05d})")
+    notifier(f"Vente n°{vente_id:07d} validée",
+             f"La vente n°{vente_id:07d} ({d['v']['client']}, {filtre_nombre(d['total'])} {DEVISE}) a été validée "
+             "par le CSA. La facture et le bon de sortie sont disponibles.",
+             roles_dest=("caisse",), user_ids=(d["v"]["user_id"],))
+    flash("Vente validée. La facture et le bon de sortie sont générés, et la caisse peut la voir.", "success")
     return redirect(url_for("vente_bon", vente_id=vente_id))
 
 
@@ -4662,8 +4690,11 @@ def caisse():
             return redirect(url_for("vente_detail", vente_id=deja))
         vente_id, erreur = enregistrer_vente_caisse(mode, saisie)
         if not erreur:
-            flash(f"{MODES_VENTE[mode]} enregistrée ; le stock a été décrémenté. Vérifiez-la, puis validez-la "
-                  "ou modifiez-la.", "success")
+            notifier(f"Vente n°{vente_id:07d} à valider",
+                     f"{MODES_VENTE[mode]} n°{vente_id:07d} enregistrée par {session['user']['username']} : "
+                     "elle attend votre validation.", roles_dest=DROITS["ventes_valider"])
+            flash(f"{MODES_VENTE[mode]} enregistrée ; le stock a été décrémenté. Elle est transmise au CSA "
+                  "pour validation. En cas d'erreur, vous pouvez encore la modifier.", "success")
             return redirect(url_for("vente_detail", vente_id=vente_id))
         flash(erreur, "danger")
     return page_caisse(mode, saisie)
@@ -4686,7 +4717,11 @@ def vente_modifier(vente_id):
         saisie = lire_saisie_caisse()
         _vid, erreur = modifier_vente_caisse(vente_id, mode, saisie)
         if not erreur:
-            flash("Vente corrigée ; le stock et le paiement ont été mis à jour. Vérifiez-la, puis validez-la.", "success")
+            notifier(f"Vente n°{vente_id:07d} corrigée",
+                     f"La vente n°{vente_id:07d} a été corrigée par {session['user']['username']} : "
+                     "elle attend votre validation.", roles_dest=DROITS["ventes_valider"])
+            flash("Vente corrigée ; le stock et le paiement ont été mis à jour. Elle attend la validation du CSA.",
+                  "success")
             return redirect(url_for("vente_detail", vente_id=vente_id))
         flash(erreur, "danger")
     else:
@@ -6293,11 +6328,12 @@ CAISSE = r"""{% extends 'base.html' %}{% block content %}
 VENTE_DETAIL = r"""{% extends 'base.html' %}{% block content %}
 <h1>Vente n°{{ numero }} · {{ MODES_VENTE[v.mode] }}</h1>
 <p><a href="{{ url_for('ventes') }}">{{ ic('gauche') }} Toutes les ventes</a>{% if v.definitive %} · <a href="{{ url_for('vente_facture', vente_id=v.id) }}">{{ ic('recu') }} Facture imprimable</a> · <a href="{{ url_for('vente_bon', vente_id=v.id) }}">{{ ic('imprimante') }} Bon de sortie (avec lots)</a>{% endif %}</p>
-{% if not v.definitive %}<div class="panneau a-valider"><h2>{{ ic('alerte') }} Vente à valider</h2>
-<p>Vérifiez le client, les vaccins, les quantités et les montants. Si tout est juste, rendez la vente définitive : le bon de sortie est généré et la vente n'est plus modifiable. S'il y a une erreur, modifiez-la.</p>
-{% if droits.ventes_saisir %}<div class="panneau-actions">
-<form method="post" action="{{ url_for('vente_definitive', vente_id=v.id) }}" onsubmit="return confirm('Rendre cette vente définitive ? Elle ne pourra plus être modifiée.')"><button>{{ ic('valide') }} Vente définitive</button></form>
-<a class="btn secondaire" href="{{ url_for('vente_modifier', vente_id=v.id) }}">{{ ic('crayon') }} Modifier</a></div>{% endif %}</div>{% endif %}
+{% if not v.definitive %}<div class="panneau a-valider"><h2>{{ ic('alerte') }} Vente à valider par le CSA</h2>
+{% if droits.ventes_valider %}<p>Vérifiez le client, les vaccins, les quantités et les montants. Si tout est juste, validez la vente : la facture et le bon de sortie sont générés, la caisse la voit, et elle n'est plus modifiable. S'il y a une erreur, modifiez-la ou demandez à la vendeuse de la corriger.</p>
+{% else %}<p>Cette vente attend la validation du CSA. Tant qu'elle n'est pas validée, il n'y a ni facture ni bon de sortie, et vous pouvez encore la modifier en cas d'erreur.</p>{% endif %}
+{% if droits.ventes_valider or droits.ventes_saisir %}<div class="panneau-actions">
+{% if droits.ventes_valider %}<form method="post" action="{{ url_for('vente_definitive', vente_id=v.id) }}" onsubmit="return confirm('Valider cette vente ? Elle ne pourra plus être modifiée.')"><input type="hidden" name="signature" value="{{ signature }}"><button>{{ ic('valide') }} Valider la vente</button></form>{% endif %}
+{% if droits.ventes_saisir %}<a class="btn secondaire" href="{{ url_for('vente_modifier', vente_id=v.id) }}">{{ ic('crayon') }} Modifier</a>{% endif %}</div>{% endif %}</div>{% endif %}
 <div class="cartes">
 <div class="carte c-bleu"><span class="ico">{{ ic('recu') }}</span><div><b>{{ total|nombre }}</b><small>Total ({{ devise }})</small></div></div>
 {% if v.mode == 'terme' %}<div class="carte c-vert"><span class="ico">{{ ic('billets') }}</span><div><b>{{ paye|nombre }}</b><small>Déjà payé</small></div></div>
