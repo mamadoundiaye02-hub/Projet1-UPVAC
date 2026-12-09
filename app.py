@@ -320,6 +320,20 @@ def init_db():
     # une nouvelle vente de caisse reste modifiable (0) jusqu'à sa validation définitive.
     if "definitive" not in cols_ventes:
         con.execute("ALTER TABLE ventes ADD COLUMN definitive INTEGER NOT NULL DEFAULT 1")
+    # Validation par le CSA : qui a validé (son cachet et sa signature figurent sur la facture)
+    if "valide_par" not in cols_ventes:
+        con.execute("ALTER TABLE ventes ADD COLUMN valide_par INTEGER REFERENCES users(id)")
+    # Image du cachet et de la signature d'un CSA (fichier dans uploads/)
+    if "cachet" not in {r[1] for r in con.execute("PRAGMA table_info(users)")}:
+        con.execute("ALTER TABLE users ADD COLUMN cachet TEXT")
+    # Bordereau créé à la validation d'une vente : « à viser » (0) par la caissière ; les anciens sont visés (1)
+    cols_bdv = {r[1] for r in con.execute("PRAGMA table_info(bordereaux)")}
+    if "vise" not in cols_bdv:
+        con.execute("ALTER TABLE bordereaux ADD COLUMN vise INTEGER NOT NULL DEFAULT 1")
+    for colonne, definition in (("vise_le", "TEXT"), ("vise_par", "INTEGER REFERENCES users(id)"),
+                                ("vente_id", "INTEGER REFERENCES ventes(id)")):
+        if colonne not in cols_bdv:
+            con.execute(f"ALTER TABLE bordereaux ADD COLUMN {colonne} {definition}")
     # Jeton du formulaire de caisse : le même formulaire ne peut enregistrer qu'une seule vente
     con.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_ventes_jeton ON ventes(jeton)")
     # Clients : nature (entreprise / particulier), e-mail, adresse
@@ -719,7 +733,10 @@ def inject_globals():
     if "user" in session:
         nb = query("SELECT COUNT(*) AS n FROM messages WHERE destinataire_id=? AND lu=0",
                    (session["user"]["id"],), one=True)["n"]
-    return {"nb_non_lus": nb, "peut_gerer": peut_gerer(), "STATUTS": STATUTS,
+    a_viser = 0
+    if "user" in session and droit("bordereaux_saisir"):
+        a_viser = query("SELECT COUNT(*) AS n FROM bordereaux WHERE vise=0 AND annule=0", one=True)["n"]
+    return {"nb_non_lus": nb, "nb_bdv_a_viser": a_viser, "peut_gerer": peut_gerer(), "STATUTS": STATUTS,
             "annee": date.today().year, "style_page": style_page(request.endpoint), "rubrique": rubrique(request.endpoint), "jour_fr": jour_en_lettres(date.today()), "devise": DEVISE, "TYPES_DOC": TYPES_DOC,
             "droits": {k: droit(k) for k in DROITS}}
 
@@ -3392,6 +3409,39 @@ def mon_compte():
                            pret=email_pret())
 
 
+@app.route("/mon-compte/cachet", methods=["POST"])
+@roles(*DROITS["ventes_valider"])
+def mon_cachet():
+    fichier = request.files.get("cachet")
+    if not fichier or not fichier.filename:
+        flash("Choisissez l'image de votre cachet et de votre signature.", "danger")
+        return redirect(url_for("mon_compte"))
+    if fichier.filename.rsplit(".", 1)[-1].lower() not in ("png", "jpg", "jpeg"):
+        flash("Image au format PNG ou JPG uniquement.", "danger")
+        return redirect(url_for("mon_compte"))
+    stocke, _original, _taille, erreur = stocker_fichier(fichier)
+    if erreur:
+        flash(erreur, "danger")
+        return redirect(url_for("mon_compte"))
+    uid = session["user"]["id"]
+    ancien = query("SELECT cachet FROM users WHERE id=?", (uid,), one=True)["cachet"]
+    execute("UPDATE users SET cachet=? WHERE id=?", (stocke, uid))
+    if ancien:
+        supprimer_fichier(ancien)
+    audit("Image du cachet et de la signature mise à jour")
+    flash("Votre cachet et votre signature figureront sur les factures que vous validez.", "success")
+    return redirect(url_for("mon_compte"))
+
+
+@app.route("/cachets/<int:uid>")
+@roles(*DROITS["factures_vente_voir"])
+def cachet_image(uid):
+    u = query("SELECT cachet FROM users WHERE id=?", (uid,), one=True)
+    if u is None or not u["cachet"] or not os.path.exists(os.path.join(UPLOAD_DIR, u["cachet"])):
+        abort(404)
+    return send_file(os.path.join(UPLOAD_DIR, u["cachet"]), max_age=0)
+
+
 @app.route("/rapports/archives/<int:rid>/envoyer", methods=["POST"])
 @roles(*DROITS["email_config"])
 def rapport_archive_envoyer(rid):
@@ -4104,6 +4154,8 @@ def vente_bon(vente_id):
         return redirect(url_for("ventes"))
     if not v["definitive"]:
         return vente_non_validee(vente_id)
+    if droit("ventes_valider"):   # le CSA valide la facture ; le bon de sortie ne le concerne pas
+        return redirect(url_for("vente_facture", vente_id=vente_id))
     lignes = query("SELECT lv.quantite, lv.prix_unitaire, lv.quantite*lv.prix_unitaire AS montant,"
                    " va.nom AS vaccin, va.temp_min, va.temp_max, l.numero_lot, l.date_peremption"
                    " FROM lignes_vente lv JOIN lots l ON l.id=lv.lot_id"
@@ -4339,8 +4391,10 @@ def ventes():
 def charger_vente(vente_id):
     """Vente, lignes (par lot), lignes de facture (regroupées par vaccin et prix) et paiements."""
     v = query("SELECT v.*, c.nom AS client, c.type AS client_type, c.telephone AS client_tel,"
-              " c.adresse AS client_adresse, COALESCE(u.code, u.username) AS username FROM ventes v"
-              " JOIN clients c ON c.id=v.client_id JOIN users u ON u.id=v.user_id WHERE v.id=?", (vente_id,), one=True)
+              " c.adresse AS client_adresse, COALESCE(u.code, u.username) AS username,"
+              " COALESCE(uv.code, uv.username) AS valide_par_nom, uv.cachet AS valide_cachet FROM ventes v"
+              " JOIN clients c ON c.id=v.client_id JOIN users u ON u.id=v.user_id"
+              " LEFT JOIN users uv ON uv.id=v.valide_par WHERE v.id=?", (vente_id,), one=True)
     if v is None:
         return None
     lignes = query("SELECT lv.quantite, lv.prix_unitaire, lv.quantite*lv.prix_unitaire AS montant,"
@@ -4420,18 +4474,28 @@ def vente_definitive(vente_id):
             flash("La vendeuse a modifié cette vente pendant que vous la consultiez : rien n'a été validé. "
                   "Vérifiez la nouvelle version ci-dessous, puis validez-la.", "warning")
             return redirect(url_for("vente_detail", vente_id=vente_id))
-        con.execute("UPDATE ventes SET definitive=1, definitive_le=? WHERE id=? AND definitive=0", (now(), vente_id))
+        con.execute("UPDATE ventes SET definitive=1, definitive_le=?, valide_par=? WHERE id=? AND definitive=0",
+                    (now(), session["user"]["id"], vente_id))
+        numero_bdv = bordereau_a_viser(con, vente_id, [p["id"] for p in d["paiements"]])
         con.commit()
     except Exception:
         con.rollback()
         raise
-    audit(f"Vente n°{vente_id:07d} validée par le CSA (bon de sortie BS-{vente_id:05d})")
+    audit(f"Vente n°{vente_id:07d} validée par le CSA (facture définitive"
+          + (f", bordereau de versement n°{numero_bdv:07d} à viser)" if numero_bdv else ")"))
     notifier(f"Vente n°{vente_id:07d} validée",
              f"La vente n°{vente_id:07d} ({d['v']['client']}, {filtre_nombre(d['total'])} {DEVISE}) a été validée "
-             "par le CSA. La facture et le bon de sortie sont disponibles.",
-             roles_dest=("caisse",), user_ids=(d["v"]["user_id"],))
-    flash("Vente validée. La facture et le bon de sortie sont générés, et la caisse peut la voir.", "success")
-    return redirect(url_for("vente_bon", vente_id=vente_id))
+             "par le CSA : la facture définitive est disponible.",
+             user_ids=(d["v"]["user_id"],))
+    if numero_bdv:
+        notifier(f"Bordereau n°{numero_bdv:07d} à viser",
+                 f"La vente n°{vente_id:07d} ({d['v']['client']}) a été validée par le CSA. Le bordereau de "
+                 f"versement n°{numero_bdv:07d} ({filtre_nombre(d['paye'])} {DEVISE}) attend votre visa : "
+                 "ouvrez Caisse, complétez-le et visez-le.", roles_dest=DROITS["bordereaux_saisir"])
+    flash("Vente validée : la facture définitive porte votre cachet et votre signature"
+          + (f", et le bordereau de versement n°{numero_bdv:07d} est transmis à la caisse." if numero_bdv else "."),
+          "success")
+    return redirect(url_for("vente_facture", vente_id=vente_id))
 
 
 @app.route("/ventes/<int:vente_id>/paiement", methods=["POST"])
@@ -4452,9 +4516,22 @@ def vente_paiement(vente_id):
     elif montant > d["solde"] + 0.005:
         flash(f"Le montant dépasse le solde restant ({filtre_nombre(d['solde'])} {DEVISE}).", "danger")
     else:
-        execute("INSERT INTO paiements(vente_id, montant, mode, date, user_id) VALUES (?,?,?,?,?)",
-                (vente_id, montant, mode if mode in MODES_PAIEMENT else "espèces", now(), session["user"]["id"]))
-        audit(f"Encaissement de {filtre_nombre(montant)} {DEVISE} sur la vente n°{d['numero']}")
+        con = db()
+        try:
+            pid = con.execute("INSERT INTO paiements(vente_id, montant, mode, date, user_id) VALUES (?,?,?,?,?)",
+                              (vente_id, montant, mode if mode in MODES_PAIEMENT else "espèces", now(),
+                               session["user"]["id"])).lastrowid
+            numero_bdv = bordereau_a_viser(con, vente_id, [pid])
+            con.commit()
+        except Exception:
+            con.rollback()
+            raise
+        audit(f"Encaissement de {filtre_nombre(montant)} {DEVISE} sur la vente n°{d['numero']}"
+              f" (bordereau de versement n°{numero_bdv:07d} à viser)")
+        notifier(f"Bordereau n°{numero_bdv:07d} à viser",
+                 f"Versement de {filtre_nombre(montant)} {DEVISE} sur la vente n°{d['numero']} ({d['v']['client']}) : "
+                 f"le bordereau de versement n°{numero_bdv:07d} attend votre visa.",
+                 roles_dest=DROITS["bordereaux_saisir"])
         reste = d["solde"] - montant
         flash("Paiement enregistré." + (" La vente est soldée." if reste < 0.005 else
                                         f" Reste à payer : {filtre_nombre(reste)} {DEVISE}."), "success")
@@ -4828,11 +4905,33 @@ def paiements_a_verser(con):
         " IS NULL ORDER BY p.date, p.id").fetchall()
 
 
+def bordereau_a_viser(con, vente_id, paiement_ids):
+    """Dans la transaction en cours : bordereau de versement « à viser » regroupant ces encaissements
+    (ceux qui ne figurent sur aucun bordereau). Renvoie son numéro, ou None s'il n'y a rien à verser."""
+    lignes = [p for p in paiements_a_verser(con) if p["id"] in set(paiement_ids)]
+    if not lignes:
+        return None
+    dernier = con.execute("SELECT MAX(numero) FROM bordereaux").fetchone()[0]
+    numero = BORDEREAU_PREMIER_NUMERO if dernier is None else dernier + 1
+    bid = con.execute("INSERT INTO bordereaux(numero, date, user_id, versement_de, total, vise, vente_id)"
+                      " VALUES (?,?,?,?,?,0,?)", (numero, now(), session["user"]["id"], lignes[0]["client"],
+                                                 sum(p["montant"] for p in lignes), vente_id)).lastrowid
+    for p in lignes:
+        con.execute("INSERT INTO lignes_bordereau(bordereau_id, paiement_id, nature, montant, mode)"
+                    " VALUES (?,?,?,?,?)",
+                    (bid, p["id"], f"Paiement facture n°{p['vente_id']:07d} du {filtre_date_fr(p['date_vente'])}"
+                                   f" · {p['client']} (montant facture : {filtre_nombre(p['total_facture'])})",
+                     p["montant"], p["mode"]))
+    return numero
+
+
 @app.route("/bordereaux")
 @roles(*DROITS["bordereaux_voir"])
 def bordereaux():
     attente = paiements_a_verser(db())
     return render_template("bordereaux.html", nb_attente=len(attente), attente=sum(p["montant"] for p in attente),
+                           a_viser=query("SELECT COUNT(*) AS n FROM bordereaux WHERE vise=0 AND annule=0",
+                                         one=True)["n"],
                            bordereaux=query("SELECT b.*, COALESCE(u.code, u.username) AS par,"
                                             " (SELECT COUNT(*) FROM lignes_bordereau lb WHERE lb.bordereau_id=b.id) AS nb"
                                             " FROM bordereaux b JOIN users u ON u.id=b.user_id ORDER BY b.numero DESC"))
@@ -4906,6 +5005,41 @@ def bordereau_detail(bid):
     modes = {l["mode"] or "espèces" for l in lignes}
     return render_template("bordereau.html", b=b, lignes=lignes, modes=modes, vides=max(0, 6 - len(lignes)),
                            autres=sorted(modes - {"espèces", "chèque"}), lettres=nombre_en_lettres(b["total"]))
+
+
+@app.route("/bordereaux/<int:bid>/viser", methods=["POST"])
+@roles(*DROITS["bordereaux_saisir"])
+def bordereau_viser(bid):
+    f = request.form
+    retour = redirect(url_for("bordereau_detail", bid=bid))
+    versement_de = re.sub(r"\s+", " ", f.get("versement_de", "")).strip()[:120]
+    if not versement_de:
+        flash("Indiquez de qui vient le versement.", "danger")
+        return retour
+    con = db()
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        b = con.execute("SELECT * FROM bordereaux WHERE id=? AND vise=0 AND annule=0", (bid,)).fetchone()
+        if b is None:
+            con.rollback()
+            flash("Ce bordereau est introuvable, déjà visé ou annulé.", "warning")
+            return retour
+        lignes = con.execute("SELECT id, mode FROM lignes_bordereau WHERE bordereau_id=?", (bid,)).fetchall()
+        cheque = f.get("cheque_ref", "").strip()[:120] if any(l["mode"] == "chèque" for l in lignes) else ""
+        con.execute("UPDATE bordereaux SET versement_de=?, numero_ordre=?, ref_tresorerie=?, cheque_ref=?,"
+                    " vise=1, vise_le=?, vise_par=?, date=? WHERE id=?",
+                    (versement_de, f.get("numero_ordre", "").strip()[:30], f.get("ref_tresorerie", "").strip()[:200],
+                     cheque, now(), session["user"]["id"], now(), bid))
+        for l in lignes:
+            con.execute("UPDATE lignes_bordereau SET imputation=? WHERE id=?",
+                        (f.get(f"imputation_{l['id']}", "").strip()[:80], l["id"]))
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
+    audit(f"Bordereau de versement n°{b['numero']:07d} visé par la caisse ({filtre_nombre(b['total'])} {DEVISE})")
+    flash("Bordereau visé : vous pouvez l'imprimer.", "success")
+    return retour
 
 
 @app.route("/bordereaux/<int:bid>/annuler", methods=["POST"])
@@ -5476,6 +5610,8 @@ input.recherche{width:100%;max-width:400px;margin:4px 0 12px;padding-left:12px}
 .fact-lettres{margin:14px 0 2px;font-size:14px;line-height:1.9}.fact-lettres .ecrit{border-bottom:1px dotted #555;font-weight:bold;padding:0 4px}
 .fact-paiement{font-size:12.5px;margin:4px 0 0;color:#333}
 .fact-sign{display:flex;flex-direction:column;align-items:flex-end;gap:6px;margin:18px 6px 56px;font-weight:bold;font-size:13px}
+.fact-csa{display:flex;flex-direction:column;align-items:center}.fact-cachet{display:flex;flex-direction:column;align-items:center;margin-top:4px;font-weight:normal}
+.fact-cachet img{max-height:95px;max-width:200px;mix-blend-mode:multiply}.fact-cachet small{font-size:10px;color:#444}
 .fact-pied{border-top:1px solid #999;padding-top:6px;font-size:11px;text-align:center;color:#333}
 .tampon-annule{position:absolute;top:42%;left:50%;transform:translate(-50%,-50%) rotate(-18deg);font-size:84px;font-weight:bold;color:rgba(198,40,40,.28);border:8px solid rgba(198,40,40,.28);padding:0 24px;border-radius:12px;z-index:2;pointer-events:none}
 @media(max-width:640px){.fact{padding:14px}.fact-table{font-size:12px}.fact-cadre{max-width:none}
@@ -5727,6 +5863,7 @@ html[data-theme=sombre] .theme-btn,html[data-theme=sombre] .flash .fermer,html[d
 <body class="{% if session.user %}avec-menu {% endif %}{% block bodyclass %}{% endblock %}">
 {% macro lien(url, actif, ico, texte, nb=0) %}<a href="{{ url }}"{% if actif %} class="actif" aria-current="page"{% endif %}><span class="i">{{ ic(ico) }}</span><span>{{ texte }}</span>{% if nb %}<span class="pastille-nb">{{ nb }}</span>{% endif %}</a>{% endmacro %}
 {% if session.user %}{% set r = session.user.role %}{% set ep = request.endpoint or '' %}
+{% macro direct(titre, ico, url, actif, nb=0) %}<div class="groupe{% if actif %} actif{% endif %}"><a class="groupe-titre" href="{{ url }}"{% if actif %} aria-current="page"{% endif %}>{{ ic(ico) }}<span>{{ titre }}</span>{% if nb %}<span class="pastille-nb">{{ nb }}</span>{% endif %}</a></div>{% endmacro %}
 {% macro groupe(titre, ico, actif) %}<div class="groupe{% if actif %} actif{% endif %}"><button type="button" class="groupe-titre" aria-expanded="false">{{ ic(ico) }}<span>{{ titre }}</span><svg class="ic fl" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button><div class="deroulant">{{ caller() }}</div></div>{% endmacro %}
 <header class="entete-app" id="entete">
 <div class="entete-barre">
@@ -5736,27 +5873,26 @@ html[data-theme=sombre] .theme-btn,html[data-theme=sombre] .flash .fermer,html[d
 {{ lien(url_for('index'), ep == 'index', 'accueil', 'Tableau de bord') }}
 {% if droits.rapports_voir %}{{ lien(url_for('rapports'), ep.startswith('rapport'), 'graphique', 'Rapports') }}{% endif %}
 {% endcall %}
-{% call groupe('Stock', 'colis', ep.startswith('lot') or ep.startswith('vaccin') or ep.startswith('mouvement') or ep.startswith('reservation') or ep.startswith('inventaire') or ep.startswith('article')) %}
+{% if not (droits.articles_voir or droits.mouvements_voir or droits.inventaire_voir) %}{{ direct('Stock', 'colis', url_for('lots'), ep.startswith('lot') or ep.startswith('vaccin')) }}
+{% else %}{% call groupe('Stock', 'colis', ep.startswith('lot') or ep.startswith('vaccin') or ep.startswith('mouvement') or ep.startswith('reservation') or ep.startswith('inventaire') or ep.startswith('article')) %}
 {{ lien(url_for('lots'), ep.startswith('lot') or ep.startswith('vaccin'), 'seringue', 'Stock vaccin') }}
 {% if droits.articles_voir %}{{ lien(url_for('articles'), ep.startswith('article'), 'outils', 'Stock intrant') }}{% endif %}
 {% if droits.mouvements_voir %}{{ lien(url_for('mouvements'), ep.startswith('mouvement'), 'echange', 'Entrées / sorties (intrants)') }}
 {{ lien(url_for('reservations'), ep.startswith('reservation'), 'sablier', 'Réservations de vaccins') }}{% endif %}
 {% if droits.inventaire_voir %}{{ lien(url_for('inventaire_stock'), ep.startswith('inventaire'), 'inventaire', 'Inventaire') }}{% endif %}
-{% endcall %}{% endif %}
+{% endcall %}{% endif %}{% endif %}
 {% if droits.clients_voir or droits.commandes_voir or droits.ventes_voir or droits.ventes_saisir or droits.factures_voir or droits.factures_vente_voir or droits.bordereaux_voir %}
 {% call groupe('Vente', 'panier', ep.startswith('encaissement') or (ep.startswith('bordereau') and not droits.bordereaux_saisir) or ep.startswith('caisse') or ep.startswith('commande') or ep.startswith('vente') or ep.startswith('facture') or ep.startswith('client')) %}
-{% if droits.ventes_saisir %}{{ lien(url_for('caisse'), ep.startswith('caisse'), 'panier', 'Caisse') }}{% endif %}
+{% if droits.ventes_saisir and not droits.ventes_voir %}{{ lien(url_for('caisse'), ep.startswith('caisse'), 'panier', 'Nouvelle vente') }}{% endif %}
 {% if droits.commandes_voir %}{{ lien(url_for('commandes'), ep.startswith('commande'), 'recu', 'Commandes') }}{% endif %}
-{% if droits.ventes_voir %}{{ lien(url_for('ventes'), ep.startswith('vente') and ep != 'ventes_inventaire', 'billets', 'Ventes') }}{% endif %}
+{% if droits.ventes_voir %}{{ lien(url_for('ventes'), (ep.startswith('vente') and ep != 'ventes_inventaire') or ep.startswith('caisse'), 'billets', 'Ventes') }}{% endif %}
 {% if droits.factures_vente_voir and not droits.ventes_voir %}{{ lien(url_for('encaissement_factures'), ep.startswith('encaissement') or ep == 'vente_facture', 'recu', 'Factures de vente') }}{% endif %}
 {% if droits.ventes_inventaire_voir %}{{ lien(url_for('ventes_inventaire'), ep == 'ventes_inventaire', 'inventaire', 'Inventaire des ventes') }}{% endif %}
 {% if droits.bordereaux_voir and not droits.bordereaux_saisir %}{{ lien(url_for('bordereaux'), ep.startswith('bordereau'), 'billets', 'Bordereaux de versement') }}{% endif %}
 {% if droits.factures_voir %}{{ lien(url_for('factures'), ep.startswith('facture'), 'fichier', 'Factures') }}{% endif %}
 {% if droits.clients_voir %}{{ lien(url_for('clients'), ep.startswith('client'), 'utilisateurs', 'Clients') }}{% endif %}
 {% endcall %}{% endif %}
-{% if droits.bordereaux_saisir %}{% call groupe('Caisse', 'billets', ep.startswith('bordereau')) %}
-{{ lien(url_for('bordereaux'), ep.startswith('bordereau'), 'billets', 'Bordereaux de versement') }}
-{% endcall %}{% endif %}
+{% if droits.bordereaux_saisir %}{{ direct('Caisse', 'billets', url_for('bordereaux'), ep.startswith('bordereau'), nb_bdv_a_viser) }}{% endif %}
 <div class="groupe{% if ep.startswith('message') %} actif{% endif %}"><a class="groupe-titre" href="{{ url_for('messages') }}">{{ ic('mail') }}<span>Messagerie</span>{% if nb_non_lus %}<span class="pastille-nb">{{ nb_non_lus }}</span>{% endif %}</a></div>
 {% if droits.referentiels_voir or droits.utilisateurs or droits.audit or droits.reinitialiser %}
 {% call groupe('Administration', 'bouclier', ep.startswith('referentiel') or ep.startswith('ref_') or ep.startswith('utilisateur') or ep.startswith('email_') or ep == 'journal' or ep.startswith('donnees')) %}
@@ -6181,7 +6317,7 @@ CLIENT_FICHE = """{% extends 'base.html' %}{% block content %}
 {% endblock %}"""
 
 VENTES = """{% extends 'base.html' %}{% block content %}
-<h1>Ventes</h1>{% if droits.ventes_saisir %}<p><a href="{{ url_for('caisse') }}"><button>{{ ic('panier') }} Nouvelle vente (caisse)</button></a></p>{% endif %}
+<h1>Ventes</h1>{% if droits.ventes_saisir %}<p><a href="{{ url_for('caisse') }}"><button>{{ ic('panier') }} Nouvelle vente</button></a></p>{% endif %}
 <div class="onglets">
 <a href="{{ url_for('ventes') }}" class="{{ 'actif' if not flt.mode and not statut }}">Toutes</a>
 <a href="{{ url_for('ventes', mode='comptant') }}" class="{{ 'actif' if flt.mode == 'comptant' }}">Vente au comptant</a>
@@ -6327,12 +6463,12 @@ CAISSE = r"""{% extends 'base.html' %}{% block content %}
 
 VENTE_DETAIL = r"""{% extends 'base.html' %}{% block content %}
 <h1>Vente n°{{ numero }} · {{ MODES_VENTE[v.mode] }}</h1>
-<p><a href="{{ url_for('ventes') }}">{{ ic('gauche') }} Toutes les ventes</a>{% if v.definitive %} · <a href="{{ url_for('vente_facture', vente_id=v.id) }}">{{ ic('recu') }} Facture imprimable</a> · <a href="{{ url_for('vente_bon', vente_id=v.id) }}">{{ ic('imprimante') }} Bon de sortie (avec lots)</a>{% endif %}</p>
+<p><a href="{{ url_for('ventes') }}">{{ ic('gauche') }} Toutes les ventes</a>{% if v.definitive %} · <a href="{{ url_for('vente_facture', vente_id=v.id) }}">{{ ic('recu') }} Facture imprimable</a>{% if not droits.ventes_valider %} · <a href="{{ url_for('vente_bon', vente_id=v.id) }}">{{ ic('imprimante') }} Bon de sortie (avec lots)</a>{% endif %}{% endif %}</p>
 {% if not v.definitive %}<div class="panneau a-valider"><h2>{{ ic('alerte') }} Vente à valider par le CSA</h2>
-{% if droits.ventes_valider %}<p>Vérifiez le client, les vaccins, les quantités et les montants. Si tout est juste, validez la vente : la facture et le bon de sortie sont générés, la caisse la voit, et elle n'est plus modifiable. S'il y a une erreur, modifiez-la ou demandez à la vendeuse de la corriger.</p>
-{% else %}<p>Cette vente attend la validation du CSA. Tant qu'elle n'est pas validée, il n'y a ni facture ni bon de sortie, et vous pouvez encore la modifier en cas d'erreur.</p>{% endif %}
+{% if droits.ventes_valider %}<p>Vérifiez la conformité de la transaction : client, vaccins, quantités et montants. Si tout est juste, validez : la facture définitive est générée avec votre cachet et votre signature, un bordereau de versement est transmis à la caisse pour visa, et la vente n'est plus modifiable. S'il y a une erreur, demandez à la vendeuse de la corriger.</p>
+{% else %}<p>Cette vente attend la validation du CSA. Tant qu'elle n'est pas validée, il n'y a pas de facture définitive, et vous pouvez encore la modifier en cas d'erreur.</p>{% endif %}
 {% if droits.ventes_valider or droits.ventes_saisir %}<div class="panneau-actions">
-{% if droits.ventes_valider %}<form method="post" action="{{ url_for('vente_definitive', vente_id=v.id) }}" onsubmit="return confirm('Valider cette vente ? Elle ne pourra plus être modifiée.')"><input type="hidden" name="signature" value="{{ signature }}"><button>{{ ic('valide') }} Valider la vente</button></form>{% endif %}
+{% if droits.ventes_valider %}<form method="post" action="{{ url_for('vente_definitive', vente_id=v.id) }}" onsubmit="return confirm('Valider cette vente ? La facture définitive portera votre cachet et votre signature, et la vente ne pourra plus être modifiée.')"><input type="hidden" name="signature" value="{{ signature }}"><button>{{ ic('valide') }} Valider la facture</button></form>{% endif %}
 {% if droits.ventes_saisir %}<a class="btn secondaire" href="{{ url_for('vente_modifier', vente_id=v.id) }}">{{ ic('crayon') }} Modifier</a>{% endif %}</div>{% endif %}</div>{% endif %}
 <div class="cartes">
 <div class="carte c-bleu"><span class="ico">{{ ic('recu') }}</span><div><b>{{ total|nombre }}</b><small>Total ({{ devise }})</small></div></div>
@@ -6381,7 +6517,8 @@ FACTURE_VENTE = r"""{% extends 'base.html' %}{% block content %}
 </table>
 <p class="fact-lettres"><b>Arrêté la présente à la somme de</b> <span class="ecrit">{{ lettres }} francs CFA</span></p>
 <p class="fact-paiement">{{ MODES_VENTE[v.mode] }}{% if v.mode in ('comptant', 'etranger') %} · payée{% elif v.mode == 'terme' %} · échéance {{ v.echeance|date_fr }}{% if paye %} · acompte versé : {{ paye|nombre }} {{ devise }}{% endif %} · reste à payer : {{ solde|nombre }} {{ devise }}{% endif %}</p>
-<div class="fact-sign"><span>Le Chef de l'Unité P.O</span><span>Le Chef du Service Administratif</span></div>
+<div class="fact-sign"><span>Le Chef de l'Unité P.O</span><span class="fact-csa">Le Chef du Service Administratif{% if v.valide_par %}
+<span class="fact-cachet">{% if v.valide_cachet %}<img src="{{ url_for('cachet_image', uid=v.valide_par) }}" alt="Cachet et signature du CSA">{% endif %}<small>Validée le {{ v.definitive_le|date_fr }} par {{ v.valide_par_nom }}</small></span>{% endif %}</span></div>
 <div class="fact-pied">{{ societe.nom|upper }} — PRODUCTION DE VACCINS, {{ societe.adresse }} · Tél : {{ societe.tel }}<br>Facture éditée le {{ imprime_le }} par {{ session.user.code or session.user.username }}</div>
 </div>{% endset %}
 {{ deux_exemplaires(exemplaire) }}
@@ -6428,11 +6565,13 @@ ENCAISSEMENT_FACTURES = """{% extends 'base.html' %}{% block content %}
 BORDEREAUX = """{% extends 'base.html' %}{% block content %}
 <h1>Bordereaux de versement</h1>
 <div class="cartes">
-<div class="carte {{ 'c-orange' if attente else 'c-vert' }}"><span class="ico">{{ ic('billets') }}</span><div><b>{{ attente|nombre }}</b><small>{{ devise }} à verser · {{ nb_attente }} encaissement(s)</small></div></div></div>
-{% if droits.bordereaux_saisir %}<p><a class="btn" href="{{ url_for('bordereau_nouveau') }}">{{ ic('plus') }} Nouveau bordereau</a></p>{% endif %}
+<div class="carte {{ 'c-orange' if a_viser else 'c-vert' }}"><span class="ico">{{ ic('alerte') }}</span><div><b>{{ a_viser }}</b><small>Bordereau(x) à viser</small></div></div>
+<div class="carte {{ 'c-orange' if attente else 'c-vert' }}"><span class="ico">{{ ic('billets') }}</span><div><b>{{ attente|nombre }}</b><small>{{ devise }} encaissé(s) hors bordereau · {{ nb_attente }} encaissement(s)</small></div></div></div>
+{% if a_viser and droits.bordereaux_saisir %}<div class="flash warning"><span>{{ a_viser }} bordereau(x) créé(s) à la validation des ventes par le CSA attendent votre visa : ouvrez-les, complétez-les et visez-les.</span></div>{% endif %}
+{% if droits.bordereaux_saisir and attente %}<p><a class="btn secondaire" href="{{ url_for('bordereau_nouveau') }}">{{ ic('plus') }} Bordereau pour les encaissements hors bordereau</a></p>{% endif %}
 <table><tr><th>N°</th><th>Date</th><th>Versement de</th><th class="num">Encaissements</th><th class="num">Total ({{ devise }})</th><th>Établi par</th><th>État</th><th></th></tr>
 {% for b in bordereaux %}<tr><td>{{ '%07d'|format(b.numero) }}</td><td>{{ b.date|date_fr }}</td><td>{{ b.versement_de }}</td><td class="num">{{ b.nb }}</td><td class="num">{{ b.total|nombre }}</td><td>{{ b.par }}</td>
-<td>{% if b.annule %}<span class="badge b-périmé">Annulé</span>{% else %}<span class="badge b-conforme">Établi</span>{% endif %}</td>
+<td>{% if b.annule %}<span class="badge b-périmé">Annulé</span>{% elif not b.vise %}<span class="badge b-quarantaine">À viser</span>{% else %}<span class="badge b-conforme">Visé</span>{% endif %}</td>
 <td><a href="{{ url_for('bordereau_detail', bid=b.id) }}">{{ ic('imprimante') }} Ouvrir</a></td></tr>
 {% else %}<tr><td colspan="8">Aucun bordereau pour le moment.</td></tr>{% endfor %}</table>
 {% endblock %}"""
@@ -6471,8 +6610,20 @@ BORDEREAU_NOUVEAU = """{% extends 'base.html' %}{% block content %}
 {% endblock %}"""
 
 BORDEREAU = """{% extends 'base.html' %}{% block content %}
+{% if not b.vise and not b.annule %}<div class="panneau a-valider no-print"><h2>{{ ic('alerte') }} Bordereau à viser par la caisse</h2>
+{% if droits.bordereaux_saisir %}<p>Ce bordereau a été créé à la validation de la vente par le CSA. Vérifiez les montants, complétez les références, puis visez-le : il devient définitif et imprimable.</p>
+<form method="post" action="{{ url_for('bordereau_viser', bid=b.id) }}" onsubmit="return confirm('Viser ce bordereau ? Il ne pourra plus être modifié.')">
+<div class="grille">
+<label>Versement de M. / Mme<input name="versement_de" required maxlength="120" value="{{ b.versement_de }}"></label>
+<label>N° 33/ (facultatif)<input name="numero_ordre" maxlength="30" value="{{ b.numero_ordre or '' }}"></label>
+<label>Réf J O Trésorerie (facultatif)<input name="ref_tresorerie" maxlength="200" value="{{ b.ref_tresorerie or '' }}"></label>
+{% if 'chèque' in modes %}<label>Références du chèque<input name="cheque_ref" maxlength="120" value="{{ b.cheque_ref or '' }}"></label>{% endif %}
+</div>
+{% for l in lignes %}<label>Imputation · {{ l.montant|nombre }} {{ devise }} (facultatif)<input name="imputation_{{ l.id }}" maxlength="80" value="{{ l.imputation or '' }}"></label>{% endfor %}
+<p><button>{{ ic('valide') }} Viser le bordereau</button></p></form>
+{% else %}<p>Ce bordereau attend le visa de la caisse.</p>{% endif %}</div>{% endif %}
 <div class="no-print actions-bon">
-{% if not b.annule %}<button onclick="window.print()">{{ ic('imprimante') }} Imprimer le bordereau</button>{% endif %}
+{% if b.vise and not b.annule %}<button onclick="window.print()">{{ ic('imprimante') }} Imprimer le bordereau</button>{% endif %}
 <a href="{{ url_for('bordereaux') }}">Tous les bordereaux</a>
 {% if b.annule %}<span class="badge b-périmé">Annulé : {{ b.motif_annulation }}</span>
 {% elif droits.bordereaux_annuler %}<form method="post" class="en-ligne" action="{{ url_for('bordereau_annuler', bid=b.id) }}" onsubmit="return confirm('Annuler ce bordereau ?')">
@@ -6480,7 +6631,7 @@ BORDEREAU = """{% extends 'base.html' %}{% block content %}
 </div>
 {% from 'deux_exemplaires.html' import deux_exemplaires %}
 {% set exemplaire %}<div class="bon bdv">
-{% if b.annule %}<div class="bdv-annule">ANNULÉ</div>{% endif %}
+{% if b.annule %}<div class="bdv-annule">ANNULÉ</div>{% elif not b.vise %}<div class="bdv-annule">À VISER</div>{% endif %}
 <div class="bdv-tete">
 <div class="bdv-org"><img src="{{ url_for('static', filename='logo.png') }}" alt="ISRA">
 <div>REPUBLIQUE DU SENEGAL<br><b>MINISTERE<br>DE L'AGRICULTURE<br>ET DE L'EQUIPEMENT RURAL</b><br><b>Institut Sénégalais<br>de Recherches Agricoles</b><br><b class="bdv-isra">I.S.R.A</b></div></div>
@@ -7208,6 +7359,12 @@ MON_COMPTE = """{% extends 'base.html' %}{% block content %}
 {% if droits.rapports_voir %}<label class="case" style="flex-direction:row;align-items:center;gap:6px;font-size:14px;color:#222"><input type="checkbox" name="notif_rapports" value="1" {% if u.notif_rapports %}checked{% endif %}> Recevoir le rapport mensuel par e-mail</label>{% endif %}
 <button>Enregistrer</button></form>
 {% if not pret %}<p><small>Les envois d'e-mails ne sont pas encore activés sur cette plateforme : vos choix seront pris en compte dès leur activation.</small></p>{% endif %}
+{% if droits.ventes_valider %}<h2>Mon cachet et ma signature</h2>
+<p><small>Cette image figure sur chaque facture que vous validez, sous « Le Chef du Service Administratif ». Scannez ou photographiez votre cachet avec votre signature sur un fond blanc (PNG ou JPG).</small></p>
+{% if u.cachet %}<p><img src="{{ url_for('cachet_image', uid=u.id) }}" alt="Mon cachet et ma signature" style="max-height:120px;max-width:260px;border:1px solid #ccc;padding:4px;background:#fff"></p>{% else %}<p class="compte">Aucune image pour le moment : la facture indiquera seulement votre nom et la date de validation.</p>{% endif %}
+<form class="card" method="post" action="{{ url_for('mon_cachet') }}" enctype="multipart/form-data">
+<label>Image (PNG ou JPG)<input type="file" name="cachet" accept=".png,.jpg,.jpeg" required></label>
+<button>{{ 'Remplacer' if u.cachet else 'Enregistrer' }} mon cachet</button></form>{% endif %}
 <p><a href="{{ url_for('mot_de_passe') }}">Changer mon mot de passe</a></p>
 {% endblock %}"""
 
