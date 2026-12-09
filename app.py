@@ -6446,9 +6446,9 @@ CAISSE = r"""{% extends 'base.html' %}{% block content %}
 <label>Acompte versé maintenant (facultatif)<input name="acompte" type="text" inputmode="decimal" value="{{ saisie.acompte if saisie else '' }}"></label>
 <label>Mode de paiement de l'acompte<select name="mode_paiement">{% for m in MODES_PAIEMENT %}<option {% if saisie and saisie.mode_paiement == m %}selected{% endif %}>{{ m }}</option>{% endfor %}</select></label>{% endif %}
 </div></fieldset>
-<p><button>{% if modif %}Enregistrer la correction{% elif mode == 'terme' %}Enregistrer la vente à terme{% else %}Encaisser et enregistrer la vente{% endif %}</button>
+<p><button>{% if modif %}Enregistrer la correction{% else %}{{ ic('valide') }} Valider la vente{% endif %}</button>
 {% if modif %}&nbsp; <a href="{{ url_for('vente_detail', vente_id=modif.v.id) }}">Annuler</a>{% endif %}</p>
-<p><small>Le stock est décrémenté automatiquement selon la règle FEFO (lots conformes et non périmés, péremption la plus proche d'abord). Après l'enregistrement, vous pouvez encore modifier la vente ; le bon de sortie et la facture sont générés quand elle devient définitive.</small></p>
+<p><small>Le stock est décrémenté automatiquement selon la règle FEFO (lots conformes et non périmés, péremption la plus proche d'abord). La vente est ensuite transmise au CSA ; tant qu'il ne l'a pas validée, vous pouvez encore la modifier. L'encaissement se fait à la caisse.</small></p>
 </form>
 <template id="modele-ligne">{{ ligne({}) }}</template>
 <script>
