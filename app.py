@@ -214,6 +214,8 @@ CREATE TABLE IF NOT EXISTS lignes_bordereau(
   id INTEGER PRIMARY KEY, bordereau_id INTEGER NOT NULL REFERENCES bordereaux(id),
   paiement_id INTEGER NOT NULL REFERENCES paiements(id), nature TEXT NOT NULL,
   montant REAL NOT NULL, mode TEXT, imputation TEXT);
+CREATE TABLE IF NOT EXISTS ventes_vues(
+  user_id INTEGER NOT NULL, vente_id INTEGER NOT NULL, PRIMARY KEY(user_id, vente_id));
 CREATE TABLE IF NOT EXISTS audit(
   id INTEGER PRIMARY KEY, date TEXT NOT NULL, user_id INTEGER, action TEXT NOT NULL);
 """
@@ -999,6 +1001,19 @@ def lien_message(sujet):
     return None
 
 
+@app.before_request
+def messages_lus_a_l_ouverture():
+    """Ouvrir la page dont parle un message (vente, bordereau, commande…) le marque comme lu, quel que soit
+    le chemin suivi pour y arriver (alerte, liste, message)."""
+    if request.method != "GET" or request.endpoint in (None, "static") or "user" not in session:
+        return
+    lus = [m["id"] for m in query("SELECT id, sujet FROM messages WHERE destinataire_id=? AND lu=0",
+                                  (session["user"]["id"],))
+           if (lien_message(m["sujet"] or "") or "").split("?")[0] == request.path]
+    if lus:
+        execute(f"UPDATE messages SET lu=1 WHERE id IN ({', '.join('?' for _ in lus)})", lus)
+
+
 def notifier_admins(sujet, corps):
     notifier(sujet, corps, roles_dest=("admin", "responsable_stock"))
 
@@ -1192,7 +1207,9 @@ def index():
                     (session["user"]["id"],), one=True)["n"]
     reste_encaisser, nb_retard = creances() if droit("ventes_voir") else (0, 0)
     if droit("ventes_saisir") or droit("ventes_valider"):
-        n_conf = query("SELECT COUNT(*) AS n FROM ventes WHERE definitive=0", one=True)["n"]
+        n_conf = query("SELECT COUNT(*) AS n FROM ventes v WHERE v.definitive=0 AND NOT EXISTS"
+                       " (SELECT 1 FROM ventes_vues vv WHERE vv.vente_id=v.id AND vv.user_id=?)",
+                       (session["user"]["id"],), one=True)["n"]
         if n_conf:
             alertes.append(("warning", f"{n_conf} vente(s) à valider par le CSA" if droit("ventes_valider")
                             else f"{n_conf} vente(s) en attente de validation par le CSA",
@@ -4471,6 +4488,8 @@ def vente_detail(vente_id):
     if d is None:
         flash("Vente introuvable.", "danger")
         return redirect(url_for("ventes"))
+    if not d["v"]["definitive"]:
+        execute("INSERT OR IGNORE INTO ventes_vues(user_id, vente_id) VALUES (?,?)", (session["user"]["id"], vente_id))
     return render_template("vente_detail.html", MODES_VENTE=MODES_VENTE, MODES_PAIEMENT=MODES_PAIEMENT,
                            signature=signature_vente(d), **d)
 
@@ -4628,6 +4647,7 @@ def modifier_vente_caisse(vente_id, mode, s):
     detail = ", ".join(f"{l['vaccin']} × {l['quantite']}" for l in avant["regroupees"])
     audit(f"Vente n°{vente_id:07d} modifiée ; avant : {avant['v']['client']}, {detail}, "
           f"{filtre_nombre(avant['total'])} {DEVISE}")
+    execute("DELETE FROM ventes_vues WHERE vente_id=? AND user_id<>?", (vente_id, session["user"]["id"]))
     return vid, None
 
 
@@ -5131,7 +5151,7 @@ def donnees_essai():
                     fichiers += [r["fichier"] for r in con.execute(
                         "SELECT fichier FROM pieces_jointes WHERE objet=?", (o,))]
                     con.execute("DELETE FROM pieces_jointes WHERE objet=?", (o,))
-                for table in ("lignes_bordereau", "bordereaux", "reservations_consommees", "livraisons",
+                for table in ("ventes_vues", "lignes_bordereau", "bordereaux", "reservations_consommees", "livraisons",
                               "historique_commande", "lignes_facture", "factures", "paiements"):
                     con.execute(f"DELETE FROM {table}")
                 con.execute("DELETE FROM mouvements WHERE vente_id IS NOT NULL")
