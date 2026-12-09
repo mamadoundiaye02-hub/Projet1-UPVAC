@@ -4407,15 +4407,22 @@ def clients():
                                        " FROM clients c ORDER BY c.nom"))
 
 
-def etat_paiement(mode, total, paye, echeance):
-    """(solde restant, état) : une vente au comptant ou à l'étranger est payée ; une vente à terme se suit jusqu'au solde."""
+# vente pas encore encaissée par la caisse : non validée, ou bordereau de versement en attente de visa
+EN_ATTENTE_CAISSE = ("(v.definitive=0 OR EXISTS (SELECT 1 FROM paiements p2"
+                     " JOIN lignes_bordereau lb2 ON lb2.paiement_id=p2.id JOIN bordereaux b2 ON b2.id=lb2.bordereau_id"
+                     " WHERE p2.vente_id=v.id AND b2.vise=0 AND b2.annule=0))")
+
+
+def etat_paiement(mode, total, paye, echeance, en_attente=False):
+    """(solde restant, état) : une vente au comptant ou à l'étranger est payée une fois encaissée par la caisse ;
+    une vente à terme se suit jusqu'au solde."""
     if mode in MODES_PAYES:
-        return 0, "payée"
+        return 0, "à encaisser" if en_attente else "payée"
     if mode != "terme":
         return 0, ""
     solde = max(0, total - paye)
     if solde < 0.005:
-        return 0, "soldée"
+        return 0, "à encaisser" if en_attente else "soldée"
     if echeance and echeance < date.today().isoformat():
         return solde, "en retard"
     return solde, "partielle" if paye > 0 else "à régler"
@@ -4435,9 +4442,10 @@ def ventes():
                    " (SELECT numero FROM commandes WHERE id=v.commande_id) AS commande_numero,"
                    " SUM(lv.quantite) AS qte,"
                    " SUM(lv.quantite*lv.prix_unitaire) AS total,"
-                   " (SELECT COALESCE(SUM(p.montant), 0) FROM paiements p WHERE p.vente_id=v.id) AS paye"
+                   " (SELECT COALESCE(SUM(p.montant), 0) FROM paiements p WHERE p.vente_id=v.id) AS paye,"
+                   " " + EN_ATTENTE_CAISSE + " AS en_attente"
                    + VENTES_FROM + where + " GROUP BY v.id ORDER BY v.id DESC", args):
-        solde, etat = etat_paiement(v["mode"], v["total"], v["paye"], v["echeance"])
+        solde, etat = etat_paiement(v["mode"], v["total"], v["paye"], v["echeance"], v["en_attente"])
         if statut == "impayees" and etat not in ETATS_IMPAYES:
             continue
         if statut == "a_valider" and v["definitive"]:
@@ -4472,7 +4480,8 @@ def charger_vente(vente_id):
                       " WHERE p.vente_id=? ORDER BY p.id", (vente_id,))
     total = sum(l["montant"] for l in lignes)
     paye = sum(p["montant"] for p in paiements)
-    solde, etat = etat_paiement(v["mode"], total, paye, v["echeance"])
+    en_attente = query("SELECT " + EN_ATTENTE_CAISSE + " AS x FROM ventes v WHERE v.id=?", (vente_id,), one=True)["x"]
+    solde, etat = etat_paiement(v["mode"], total, paye, v["echeance"], en_attente)
     return {"v": v, "lignes": lignes, "regroupees": regroupees, "paiements": paiements, "total": total,
             "paye": paye, "solde": solde, "etat": etat, "numero": f"{vente_id:07d}",
             "adresse": v["adresse"] or v["client_adresse"] or ""}
@@ -4998,10 +5007,11 @@ def encaissement_factures():
                    " SUM(lv.quantite*lv.prix_unitaire) AS total,"
                    " (SELECT COALESCE(SUM(p.montant), 0) FROM paiements p WHERE p.vente_id=v.id) AS paye,"
                    " (SELECT COALESCE(SUM(p.montant), 0) FROM paiements p WHERE p.vente_id=v.id"
-                   "  AND " + BORDEREAU_DU_PAIEMENT + " IS NULL) AS a_verser"
+                   "  AND " + BORDEREAU_DU_PAIEMENT + " IS NULL) AS a_verser,"
+                   " " + EN_ATTENTE_CAISSE + " AS en_attente"
                    + VENTES_FROM + where + " AND v.definitive=1 AND v.mode<>'commande'"
                    " GROUP BY v.id ORDER BY v.id DESC", args):
-        liste.append(dict(v, etat=etat_paiement(v["mode"], v["total"], v["paye"], v["echeance"])[1]))
+        liste.append(dict(v, etat=etat_paiement(v["mode"], v["total"], v["paye"], v["echeance"], v["en_attente"])[1]))
     return render_template("encaissement_factures.html", ventes=liste, q=q, du=du, au=au, MODES_VENTE=MODES_VENTE,
                            total=sum(v["total"] for v in liste), a_verser=sum(v["a_verser"] for v in liste))
 
@@ -6455,7 +6465,7 @@ VENTES = """{% extends 'base.html' %}{% block content %}
 {% for v in ventes %}<tr><td><a href="{{ url_for('vente_detail', vente_id=v.id) }}">{{ '%07d'|format(v.id) }}</a></td><td>{{ v.date|replace('T', ' ') }}</td><td>{{ v.client }}</td>
 <td>{{ MODES_VENTE[v.mode] }}{% if v.commande_id %}<br><a href="{{ url_for('commande_detail', cmd_id=v.commande_id) }}"><small>{{ v.commande_numero }}</small></a>{% endif %}</td>
 <td>{{ v.qte }}</td><td>{{ '%.0f'|format(v.total) }}</td>
-<td>{% if v.etat %}{% set cl = {'payée':'conforme','soldée':'conforme','partielle':'quarantaine','à régler':'quarantaine','en retard':'périmé'}[v.etat] %}<span class="badge b-{{ cl }}">{{ v.etat }}</span>{% if v.solde %}<br><small>reste {{ '%.0f'|format(v.solde) }}{% if v.echeance %} · éch. {{ v.echeance|date_fr }}{% endif %}</small>{% endif %}{% endif %}</td>
+<td>{% if v.etat %}{% set cl = {'payée':'conforme','soldée':'conforme','à encaisser':'quarantaine','partielle':'quarantaine','à régler':'quarantaine','en retard':'périmé'}[v.etat] %}<span class="badge b-{{ cl }}">{{ v.etat }}</span>{% if v.solde %}<br><small>reste {{ '%.0f'|format(v.solde) }}{% if v.echeance %} · éch. {{ v.echeance|date_fr }}{% endif %}</small>{% endif %}{% endif %}</td>
 <td>{{ v.username }}</td>
 <td>{% if v.definitive %}<a href="{{ url_for('vente_facture', vente_id=v.id) }}">{{ ic('recu') }} Facture</a>{% if not droits.ventes_valider %} · <a href="{{ url_for('vente_bon', vente_id=v.id) }}">{{ ic('imprimante') }} Bon de sortie</a>{% endif %}{% elif v.rejet_motif %}<span class="badge b-périmé">rejetée</span> <a href="{{ url_for('vente_detail', vente_id=v.id) }}">Ouvrir</a>{% else %}<span class="badge b-quarantaine">à valider</span> <a href="{{ url_for('vente_detail', vente_id=v.id) }}">Ouvrir</a>{% endif %}</td></tr>
 {% else %}<tr><td colspan="9">Aucune vente ne correspond à la recherche.</td></tr>{% endfor %}</table>{% endblock %}"""
@@ -6597,7 +6607,7 @@ VENTE_DETAIL = r"""{% extends 'base.html' %}{% block content %}
 <div class="carte c-bleu"><span class="ico">{{ ic('recu') }}</span><div><b>{{ total|nombre }}</b><small>Total ({{ devise }})</small></div></div>
 {% if v.mode == 'terme' %}<div class="carte c-vert"><span class="ico">{{ ic('billets') }}</span><div><b>{{ paye|nombre }}</b><small>Déjà payé</small></div></div>
 <div class="carte {{ 'c-rouge' if etat == 'en retard' else 'c-orange' if solde else 'c-vert' }}"><span class="ico">{{ ic('sablier') }}</span><div><b>{{ solde|nombre }}</b><small>Reste à payer · {{ etat }}{% if v.echeance %} · échéance {{ v.echeance|date_fr }}{% endif %}</small></div></div>
-{% else %}<div class="carte c-vert"><span class="ico">{{ ic('valide') }}</span><div><b>{{ etat or '—' }}</b><small>Paiement</small></div></div>{% endif %}
+{% else %}<div class="carte {{ 'c-orange' if etat == 'à encaisser' else 'c-vert' }}"><span class="ico">{{ ic('sablier' if etat == 'à encaisser' else 'valide') }}</span><div><b>{{ etat or '—' }}</b><small>{% if etat == 'à encaisser' %}Paiement : pas encore encaissé par la caisse{% else %}Paiement{% endif %}</small></div></div>{% endif %}
 </div>
 <p>Client : <b>{{ v.client }}</b>{% if adresse %} · {{ adresse }}{% endif %}{% if v.pays %} · Pays : <b>{{ v.pays }}</b>{% endif %}{% if v.client_tel %} · Tél : {{ v.client_tel }}{% endif %}<br>
 Date : {{ v.date|replace('T', ' ') }} · Vendeur : {{ v.username }}</p>
@@ -6639,7 +6649,7 @@ FACTURE_VENTE = r"""{% extends 'base.html' %}{% block content %}
 <tfoot><tr><td colspan="3" class="num">TOTAL ({{ devise }})</td><td class="num">{{ total|nombre }}</td></tr></tfoot>
 </table>
 <p class="fact-lettres"><b>Arrêté la présente à la somme de</b> <span class="ecrit">{{ lettres }} francs CFA</span></p>
-<p class="fact-paiement">{{ MODES_VENTE[v.mode] }}{% if v.mode in ('comptant', 'etranger') %} · payée{% elif v.mode == 'terme' %} · échéance {{ v.echeance|date_fr }}{% if paye %} · acompte versé : {{ paye|nombre }} {{ devise }}{% endif %} · reste à payer : {{ solde|nombre }} {{ devise }}{% endif %}</p>
+<p class="fact-paiement">{{ MODES_VENTE[v.mode] }}{% if v.mode in ('comptant', 'etranger') %} · {{ 'payée' if etat == 'payée' else 'à régler à la caisse' }}{% elif v.mode == 'terme' %} · échéance {{ v.echeance|date_fr }}{% if paye %} · acompte versé : {{ paye|nombre }} {{ devise }}{% endif %} · reste à payer : {{ solde|nombre }} {{ devise }}{% endif %}</p>
 <div class="fact-sign"><span>Le Chef de l'Unité P.O</span><span class="fact-csa">Le Chef du Service Administratif{% if v.valide_par %}
 <span class="fact-cachet">{% if v.valide_cachet %}<img src="{{ url_for('cachet_image', uid=v.valide_par) }}" alt="Cachet et signature du CSA">{% endif %}<small>Validée le {{ v.definitive_le|date_fr }} par {{ v.valide_par_nom }}</small></span>{% endif %}</span></div>
 <div class="fact-pied">{{ societe.nom|upper }} — PRODUCTION DE VACCINS, {{ societe.adresse }} · Tél : {{ societe.tel }}<br>Facture éditée le {{ imprime_le }} par {{ session.user.code or session.user.username }}</div>
