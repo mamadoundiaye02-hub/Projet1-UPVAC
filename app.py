@@ -315,7 +315,7 @@ def init_db():
     if "mode" not in cols_ventes:
         con.execute("ALTER TABLE ventes ADD COLUMN mode TEXT NOT NULL DEFAULT 'commande'")
         con.execute("UPDATE ventes SET mode='comptant' WHERE commande_id IS NULL")
-    for colonne in ("echeance", "adresse", "pays", "jeton", "definitive_le"):
+    for colonne in ("echeance", "adresse", "pays", "jeton", "definitive_le", "rejet_motif", "rejete_le"):
         if colonne not in cols_ventes:
             con.execute(f"ALTER TABLE ventes ADD COLUMN {colonne} TEXT")
     # Vente définitive : les ventes déjà enregistrées et les commandes livrées le sont d'office (1) ;
@@ -576,7 +576,7 @@ DROITS = {
     "paiements_saisir": ("responsable_vente", "csa"),     # encaissement des ventes à terme
     "factures_vente_voir": LECTURE_VENTES + ("caisse",),  # factures des ventes de caisse
     "ventes_inventaire_voir": LECTURE_VENTES + ("caisse",),   # doses et montants vendus par vaccin
-    "bordereaux_voir": ("caisse", "admin", "csa", "directeur"),
+    "bordereaux_voir": ("caisse", "admin", "directeur"),
     "bordereaux_saisir": ("caisse",),               # établir un bordereau de versement
     "bordereaux_annuler": ("admin",),               # annuler un bordereau établi par erreur
     "commandes_voir": ("admin", "responsable_vente", "responsable_stock", "csa", "directeur"),
@@ -1207,9 +1207,15 @@ def index():
                     (session["user"]["id"],), one=True)["n"]
     reste_encaisser, nb_retard = creances() if droit("ventes_voir") else (0, 0)
     if droit("ventes_saisir") or droit("ventes_valider"):
-        n_conf = query("SELECT COUNT(*) AS n FROM ventes v WHERE v.definitive=0 AND NOT EXISTS"
-                       " (SELECT 1 FROM ventes_vues vv WHERE vv.vente_id=v.id AND vv.user_id=?)",
+        non_vues = (" FROM ventes v WHERE v.definitive=0 AND NOT EXISTS"
+                    " (SELECT 1 FROM ventes_vues vv WHERE vv.vente_id=v.id AND vv.user_id=?)")
+        n_conf = query("SELECT COUNT(*) AS n" + non_vues + " AND v.rejet_motif IS NULL",
                        (session["user"]["id"],), one=True)["n"]
+        n_rej = 0 if droit("ventes_valider") else query("SELECT COUNT(*) AS n" + non_vues + " AND v.rejet_motif IS NOT NULL",
+                                                         (session["user"]["id"],), one=True)["n"]
+        if n_rej:
+            alertes.append(("danger", f"{n_rej} vente(s) rejetée(s) par le CSA : à corriger",
+                            url_for("ventes", statut="a_valider")))
         if n_conf:
             alertes.append(("warning", f"{n_conf} vente(s) à valider par le CSA" if droit("ventes_valider")
                             else f"{n_conf} vente(s) en attente de validation par le CSA",
@@ -4425,7 +4431,7 @@ def ventes():
     statut = request.args.get("statut", "")
     where, args = clause_ventes(flt)
     liste = []
-    for v in query("SELECT v.id, v.date, v.mode, v.echeance, v.definitive, c.nom AS client, u.username, v.commande_id,"
+    for v in query("SELECT v.id, v.date, v.mode, v.echeance, v.definitive, v.rejet_motif, c.nom AS client, u.username, v.commande_id,"
                    " (SELECT numero FROM commandes WHERE id=v.commande_id) AS commande_numero,"
                    " SUM(lv.quantite) AS qte,"
                    " SUM(lv.quantite*lv.prix_unitaire) AS total,"
@@ -4481,6 +4487,14 @@ def signature_vente(d):
     return hashlib.sha256(contenu.encode("utf-8")).hexdigest()[:16]
 
 
+def peut_modifier_vente(v):
+    """La vendeuse corrige les ventes non validées ; le CSA ne modifie que les ventes qu'il a faites lui-même :
+    celles de la vendeuse, il les valide ou les rejette."""
+    if v["definitive"] or not droit("ventes_saisir"):
+        return False
+    return not droit("ventes_valider") or v["user_id"] == session["user"]["id"]
+
+
 @app.route("/ventes/<int:vente_id>")
 @roles(*DROITS["ventes_voir"])
 def vente_detail(vente_id):
@@ -4491,7 +4505,36 @@ def vente_detail(vente_id):
     if not d["v"]["definitive"]:
         execute("INSERT OR IGNORE INTO ventes_vues(user_id, vente_id) VALUES (?,?)", (session["user"]["id"], vente_id))
     return render_template("vente_detail.html", MODES_VENTE=MODES_VENTE, MODES_PAIEMENT=MODES_PAIEMENT,
-                           signature=signature_vente(d), **d)
+                           signature=signature_vente(d), peut_modifier=peut_modifier_vente(d["v"]), **d)
+
+
+@app.route("/ventes/<int:vente_id>/rejeter", methods=["POST"])
+@roles(*DROITS["ventes_valider"])
+def vente_rejeter(vente_id):
+    retour = redirect(url_for("vente_detail", vente_id=vente_id))
+    motif = re.sub(r"\s+", " ", request.form.get("motif", "")).strip()[:300]
+    if not motif:
+        flash("Indiquez le motif du rejet : la vendeuse doit savoir quoi corriger.", "danger")
+        return retour
+    v = query("SELECT * FROM ventes WHERE id=?", (vente_id,), one=True)
+    if v is None or v["definitive"] or v["rejet_motif"]:
+        flash("Cette vente est introuvable, déjà validée ou déjà rejetée.", "warning")
+        return retour
+    if v["user_id"] == session["user"]["id"]:
+        flash("C'est votre propre vente : modifiez-la directement.", "warning")
+        return retour
+    n = db().execute("UPDATE ventes SET rejet_motif=?, rejete_le=? WHERE id=? AND definitive=0 AND rejet_motif IS NULL",
+                     (motif, now(), vente_id)).rowcount
+    db().commit()
+    if not n:
+        flash("Cette vente vient d'être validée ou rejetée.", "warning")
+        return retour
+    execute("DELETE FROM ventes_vues WHERE vente_id=? AND user_id<>?", (vente_id, session["user"]["id"]))
+    audit(f"Vente n°{vente_id:07d} rejetée par le CSA ({motif})")
+    notifier(f"Vente n°{vente_id:07d} rejetée", f"Le CSA a rejeté la vente n°{vente_id:07d}. Motif : {motif}. "
+             "Corrigez-la : elle lui sera de nouveau transmise.", user_ids=(v["user_id"],))
+    flash("Vente rejetée : elle est renvoyée à la vendeuse avec votre motif.", "success")
+    return retour
 
 
 @app.route("/ventes/<int:vente_id>/facture")
@@ -4528,6 +4571,10 @@ def vente_definitive(vente_id):
             con.rollback()
             flash("Cette vente est introuvable ou déjà validée.", "warning")
             return redirect(url_for("ventes"))
+        if d["v"]["rejet_motif"]:
+            con.rollback()
+            flash("Vous avez rejeté cette vente : elle attend la correction de la vendeuse.", "warning")
+            return redirect(url_for("vente_detail", vente_id=vente_id))
         if request.form.get("signature") != signature_vente(d):
             con.rollback()
             flash("La vendeuse a modifié cette vente pendant que vous la consultiez : rien n'a été validé. "
@@ -4648,6 +4695,7 @@ def modifier_vente_caisse(vente_id, mode, s):
     audit(f"Vente n°{vente_id:07d} modifiée ; avant : {avant['v']['client']}, {detail}, "
           f"{filtre_nombre(avant['total'])} {DEVISE}")
     execute("DELETE FROM ventes_vues WHERE vente_id=? AND user_id<>?", (vente_id, session["user"]["id"]))
+    execute("UPDATE ventes SET rejet_motif=NULL, rejete_le=NULL WHERE id=?", (vente_id,))
     return vid, None
 
 
@@ -4846,6 +4894,9 @@ def vente_modifier(vente_id):
         return redirect(url_for("ventes"))
     if d["v"]["definitive"]:
         flash("Cette vente est définitive : elle ne peut plus être modifiée.", "danger")
+        return redirect(url_for("vente_detail", vente_id=vente_id))
+    if not peut_modifier_vente(d["v"]):
+        flash("Vous ne pouvez pas modifier la vente d'une vendeuse : validez-la ou rejetez-la avec un motif.", "danger")
         return redirect(url_for("vente_detail", vente_id=vente_id))
     mode = request.form.get("mode") or request.args.get("mode") or d["v"]["mode"]
     if mode not in MODES_CAISSE:
@@ -6406,7 +6457,7 @@ VENTES = """{% extends 'base.html' %}{% block content %}
 <td>{{ v.qte }}</td><td>{{ '%.0f'|format(v.total) }}</td>
 <td>{% if v.etat %}{% set cl = {'payée':'conforme','soldée':'conforme','partielle':'quarantaine','à régler':'quarantaine','en retard':'périmé'}[v.etat] %}<span class="badge b-{{ cl }}">{{ v.etat }}</span>{% if v.solde %}<br><small>reste {{ '%.0f'|format(v.solde) }}{% if v.echeance %} · éch. {{ v.echeance|date_fr }}{% endif %}</small>{% endif %}{% endif %}</td>
 <td>{{ v.username }}</td>
-<td>{% if v.definitive %}<a href="{{ url_for('vente_facture', vente_id=v.id) }}">{{ ic('recu') }} Facture</a> · <a href="{{ url_for('vente_bon', vente_id=v.id) }}">{{ ic('imprimante') }} Bon de sortie</a>{% else %}<span class="badge b-quarantaine">à valider</span> <a href="{{ url_for('vente_detail', vente_id=v.id) }}">Ouvrir</a>{% endif %}</td></tr>
+<td>{% if v.definitive %}<a href="{{ url_for('vente_facture', vente_id=v.id) }}">{{ ic('recu') }} Facture</a>{% if not droits.ventes_valider %} · <a href="{{ url_for('vente_bon', vente_id=v.id) }}">{{ ic('imprimante') }} Bon de sortie</a>{% endif %}{% elif v.rejet_motif %}<span class="badge b-périmé">rejetée</span> <a href="{{ url_for('vente_detail', vente_id=v.id) }}">Ouvrir</a>{% else %}<span class="badge b-quarantaine">à valider</span> <a href="{{ url_for('vente_detail', vente_id=v.id) }}">Ouvrir</a>{% endif %}</td></tr>
 {% else %}<tr><td colspan="9">Aucune vente ne correspond à la recherche.</td></tr>{% endfor %}</table>{% endblock %}"""
 
 CAISSE = r"""{% extends 'base.html' %}{% block content %}
@@ -6529,12 +6580,19 @@ CAISSE = r"""{% extends 'base.html' %}{% block content %}
 VENTE_DETAIL = r"""{% extends 'base.html' %}{% block content %}
 <h1>Vente n°{{ numero }} · {{ MODES_VENTE[v.mode] }}</h1>
 <p><a href="{{ url_for('ventes') }}">{{ ic('gauche') }} Toutes les ventes</a>{% if v.definitive %} · <a href="{{ url_for('vente_facture', vente_id=v.id) }}">{{ ic('recu') }} Facture imprimable</a>{% if not droits.ventes_valider %} · <a href="{{ url_for('vente_bon', vente_id=v.id) }}">{{ ic('imprimante') }} Bon de sortie (avec lots)</a>{% endif %}{% endif %}</p>
-{% if not v.definitive %}<div class="panneau a-valider"><h2>{{ ic('alerte') }} Vente à valider par le CSA</h2>
-{% if droits.ventes_valider %}<p>Vérifiez la conformité de la transaction : client, vaccins, quantités et montants. Si tout est juste, validez : la facture définitive est générée avec votre cachet et votre signature, un bordereau de versement est transmis à la caisse pour visa, et la vente n'est plus modifiable. S'il y a une erreur, demandez à la vendeuse de la corriger.</p>
+{% if not v.definitive and v.rejet_motif %}<div class="panneau a-valider"><h2>{{ ic('alerte') }} Vente rejetée par le CSA</h2>
+<p>Motif : <b>{{ v.rejet_motif }}</b>{% if v.rejete_le %} <small>(le {{ v.rejete_le|replace('T', ' ')|truncate(16, True, '') }})</small>{% endif %}</p>
+{% if peut_modifier %}<p>Corrigez la vente : elle sera de nouveau transmise au CSA pour validation.</p>
+<div class="panneau-actions"><a class="btn" href="{{ url_for('vente_modifier', vente_id=v.id) }}">{{ ic('crayon') }} Corriger la vente</a></div>
+{% else %}<p>La vente attend la correction de la vendeuse.</p>{% endif %}</div>
+{% elif not v.definitive %}<div class="panneau a-valider"><h2>{{ ic('alerte') }} Vente à valider par le CSA</h2>
+{% if droits.ventes_valider %}<p>Vérifiez la conformité de la transaction : client, vaccins, quantités et montants. Si tout est juste, validez : la facture définitive est générée avec votre cachet et votre signature, un bordereau de versement est transmis à la caisse pour visa, et la vente n'est plus modifiable. S'il y a une erreur, rejetez-la en indiquant le motif : elle retourne à la vendeuse pour correction.</p>
 {% else %}<p>Cette vente attend la validation du CSA. Tant qu'elle n'est pas validée, il n'y a pas de facture définitive, et vous pouvez encore la modifier en cas d'erreur.</p>{% endif %}
-{% if droits.ventes_valider or droits.ventes_saisir %}<div class="panneau-actions">
+{% if droits.ventes_valider or peut_modifier %}<div class="panneau-actions">
 {% if droits.ventes_valider %}<form method="post" action="{{ url_for('vente_definitive', vente_id=v.id) }}" onsubmit="return confirm('Valider cette vente ? La facture définitive portera votre cachet et votre signature, et la vente ne pourra plus être modifiée.')"><input type="hidden" name="signature" value="{{ signature }}"><button>{{ ic('valide') }} Valider la facture</button></form>{% endif %}
-{% if droits.ventes_saisir %}<a class="btn secondaire" href="{{ url_for('vente_modifier', vente_id=v.id) }}">{{ ic('crayon') }} Modifier</a>{% endif %}</div>{% endif %}</div>{% endif %}
+{% if peut_modifier %}<a class="btn secondaire" href="{{ url_for('vente_modifier', vente_id=v.id) }}">{{ ic('crayon') }} Modifier</a>{% endif %}</div>
+{% if droits.ventes_valider and v.user_id != session.user.id %}<form class="en-ligne" method="post" action="{{ url_for('vente_rejeter', vente_id=v.id) }}" onsubmit="return confirm('Rejeter cette vente ? Elle retourne à la vendeuse avec votre motif.')" style="margin-top:10px">
+<input name="motif" required maxlength="300" placeholder="Motif du rejet (ex. prix erroné, mauvais client…)" style="min-width:320px"> <button class="danger">{{ ic('croix') }} Rejeter la facture</button></form>{% endif %}{% endif %}</div>{% endif %}
 <div class="cartes">
 <div class="carte c-bleu"><span class="ico">{{ ic('recu') }}</span><div><b>{{ total|nombre }}</b><small>Total ({{ devise }})</small></div></div>
 {% if v.mode == 'terme' %}<div class="carte c-vert"><span class="ico">{{ ic('billets') }}</span><div><b>{{ paye|nombre }}</b><small>Déjà payé</small></div></div>
