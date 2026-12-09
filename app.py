@@ -965,6 +965,40 @@ def notifier(sujet, corps, roles_dest=(), user_ids=()):
     db().commit()
 
 
+def lien_message(sujet):
+    """Page à ouvrir depuis un message automatique (d'après son sujet), si l'utilisateur y a accès."""
+    m = re.match(r"Vente n°(\d+)", sujet)
+    if m:
+        if droit("ventes_voir"):
+            return url_for("vente_detail", vente_id=int(m.group(1)))
+        return url_for("vente_facture", vente_id=int(m.group(1))) if droit("factures_vente_voir") else None
+    m = re.match(r"Bordereau n°(\d+)", sujet)
+    if m and droit("bordereaux_voir"):
+        b = query("SELECT id FROM bordereaux WHERE numero=?", (int(m.group(1)),), one=True)
+        return url_for("bordereau_detail", bid=b["id"]) if b else url_for("bordereaux")
+    m = re.match(r"Commande (\S+)", sujet)
+    if m and droit("commandes_voir"):
+        c = query("SELECT id FROM commandes WHERE numero=?", (m.group(1),), one=True)
+        return url_for("commande_detail", cmd_id=c["id"]) if c else url_for("commandes")
+    m = re.match(r"Facture (\S+) à valider", sujet)
+    if m and droit("factures_voir"):
+        f = query("SELECT id FROM factures WHERE numero=?", (m.group(1),), one=True)
+        return url_for("facture_detail", fid=f["id"]) if f else url_for("factures")
+    m = re.match(r"Stock bas : (.+)", sujet)
+    if m:
+        if droit("articles_voir"):
+            a = query("SELECT id FROM articles WHERE nom=?", (m.group(1),), one=True)
+            if a:
+                return url_for("article_detail", aid=a["id"])
+        v = query("SELECT id FROM vaccins WHERE nom=?", (m.group(1),), one=True)
+        if v and droit("vaccins_voir"):
+            return url_for("vaccin_detail", vid=v["id"])
+        return url_for("lots") if droit("stock_consulter") else None
+    if sujet.startswith(("Nouvelle réservation", "Réservation annulée")) and droit("mouvements_voir"):
+        return url_for("reservations")
+    return None
+
+
 def notifier_admins(sujet, corps):
     notifier(sujet, corps, roles_dest=("admin", "responsable_stock"))
 
@@ -1103,7 +1137,7 @@ def index():
         if j < 0:
             n_perimes += 1
             alertes.append(("danger", f"PÉRIMÉ : {l['vaccin_nom']} lot {l['numero_lot']} "
-                                      f"({l['stock']} en stock)"))
+                                      f"({l['stock']} en stock)", url_for("lot_detail", lot_id=l["id"])))
         else:
             if j <= six_mois:
                 n_proches += 1
@@ -1116,15 +1150,16 @@ def index():
                 if j <= s:
                     alertes.append(("warning", f"Péremption dans {j} j (≤ {s} j) : "
                                                f"{l['vaccin_nom']} lot {l['numero_lot']} "
-                                               f"({l['stock']} en stock)"))
+                                               f"({l['stock']} en stock)", url_for("lot_detail", lot_id=l["id"])))
                     break
             else:
                 if j <= six_mois:
                     alertes.append(("warning", f"Péremption dans {j} j (≤ 6 mois) : "
                                                f"{l['vaccin_nom']} lot {l['numero_lot']} "
-                                               f"({l['stock']} en stock)"))
+                                               f"({l['stock']} en stock)", url_for("lot_detail", lot_id=l["id"])))
         if l["statut"] in ("rappelé", "quarantaine"):
-            alertes.append(("warning", f"Lot {l['numero_lot']} en statut « {l['statut']} »"))
+            alertes.append(("warning", f"Lot {l['numero_lot']} en statut « {l['statut']} »",
+                            url_for("lot_detail", lot_id=l["id"])))
     utilisables = stocks_utilisables()
     vaccins = []
     n_bas = 0
@@ -1133,7 +1168,9 @@ def index():
         bas = total < v["seuil_min"]
         if bas:
             n_bas += 1
-            alertes.append(("danger", f"Stock bas : {v['nom']} ({total} < seuil {v['seuil_min']})"))
+            alertes.append(("danger", f"Stock bas : {v['nom']} ({total} < seuil {v['seuil_min']})",
+                            url_for("vaccin_detail", vid=v["id"]) if droit("vaccins_voir")
+                            else url_for("lots", vaccin_id=v["id"])))
         pct = 100 if v["seuil_min"] <= 0 else min(100, round(total * 100 / v["seuil_min"]))
         vaccins.append({"nom": v["nom"], "total": total, "seuil": v["seuil_min"],
                         "bas": bas, "pct": pct})
@@ -1145,7 +1182,8 @@ def index():
         for a in liste_articles({k: "" for k in ARTICLES_FILTRES}):
             if a["stock"] < a["seuil_min"]:
                 n_art_bas += 1
-                alertes.append(("danger", f"Stock bas : intrant {a['nom']} ({a['stock']} < seuil {a['seuil_min']})"))
+                alertes.append(("danger", f"Stock bas : intrant {a['nom']} ({a['stock']} < seuil {a['seuil_min']})",
+                                url_for("article_detail", aid=a["id"])))
     vm = query("SELECT COUNT(DISTINCT v.id) AS n, "
                "COALESCE(SUM(lv.quantite * lv.prix_unitaire), 0) AS montant "
                "FROM ventes v LEFT JOIN lignes_vente lv ON lv.vente_id = v.id "
@@ -1157,9 +1195,11 @@ def index():
         n_conf = query("SELECT COUNT(*) AS n FROM ventes WHERE definitive=0", one=True)["n"]
         if n_conf:
             alertes.append(("warning", f"{n_conf} vente(s) à valider par le CSA" if droit("ventes_valider")
-                            else f"{n_conf} vente(s) en attente de validation par le CSA"))
+                            else f"{n_conf} vente(s) en attente de validation par le CSA",
+                            url_for("ventes", statut="a_valider")))
     if nb_retard:
-        alertes.append(("danger", f"{nb_retard} vente(s) à terme en retard de paiement"))
+        alertes.append(("danger", f"{nb_retard} vente(s) à terme en retard de paiement",
+                        url_for("ventes", mode="terme", statut="impayees")))
     stats = {"a_encaisser": f"{reste_encaisser:,.0f}".replace(",", " "), "nb_retard": nb_retard, "doses": sum(utilisables.values()), "nb_vaccins": len(vaccins),
              "lots": n_lots, "alertes": len(alertes), "perimes": n_perimes,
              "proches": n_proches, "bas": n_bas, "art_bas": n_art_bas, "commandes": n_cmd,
@@ -5137,6 +5177,7 @@ def messages():
     envoyes = query("SELECT m.*, u.username AS a FROM messages m JOIN users u ON u.id=m.destinataire_id"
                     " WHERE m.expediteur_id=? ORDER BY m.id DESC LIMIT 50", (uid,))
     users = query("SELECT id, username, role FROM users WHERE id<>? AND actif=1 ORDER BY username", (uid,))
+    recus = [dict(m, lien=lien_message(m["sujet"] or "")) for m in recus]
     html = render_template("messages.html", recus=recus, envoyes=envoyes, users=users)
     execute("UPDATE messages SET lu=1 WHERE destinataire_id=?", (uid,))
     return html
@@ -5663,6 +5704,10 @@ ul.docs{list-style:none;padding:0;margin:0 0 10px}ul.docs li{padding:5px 0}
 .entete-page .actions{margin-left:auto;display:flex;flex-wrap:wrap;gap:8px}
 .section-titre{font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:1px;color:var(--texte-3);margin:22px 0 -4px}
 .liste-alertes{max-height:360px;overflow-y:auto;padding-right:4px}
+a.lien-alerte{text-decoration:none;color:inherit;cursor:pointer;justify-content:space-between;transition:transform .12s,box-shadow .12s}
+a.lien-alerte:hover{transform:translateX(3px);box-shadow:var(--ombre)}
+.fleche-alerte{white-space:nowrap;font-weight:600;font-size:13px;opacity:.75}a.lien-alerte:hover .fleche-alerte{opacity:1}
+tr.msg-lien{cursor:pointer}tr.msg-lien:hover td{background:rgba(43,115,19,.07)}
 .resume-alertes{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 12px}
 .legende-graph{font-size:12px;color:var(--texte-2);margin:-4px 0 6px}
 
@@ -6061,7 +6106,7 @@ INDEX = """{% extends 'base.html' %}{% block content %}
 {% if alertes|length - nb_danger %}<span class="badge b-quarantaine">{{ alertes|length - nb_danger }} à surveiller</span>{% endif %}
 </div>{% endif %}
 <div class="liste-alertes">
-{% for niveau, texte in alertes|sort(attribute=0) %}<div class="flash {{ niveau }}"><span>{{ texte }}</span></div>
+{% for niveau, texte, lien in alertes|sort(attribute=0) %}<a class="flash {{ niveau }} lien-alerte" href="{{ lien }}"><span>{{ texte }}</span><span class="fleche-alerte">Ouvrir ›</span></a>
 {% else %}<div class="flash success"><span>Aucune alerte : tout est en ordre.</span></div>{% endfor %}
 </div></div>
 
@@ -6691,9 +6736,10 @@ MESSAGES = """{% extends 'base.html' %}{% block content %}
 <label style="grid-column:1/-1">Message<textarea name="corps" rows="3"></textarea></label>
 <button>Envoyer</button></form>
 <h2>Boîte de réception</h2>
-<table><tr><th>Date</th><th>De</th><th>Sujet</th><th>Message</th></tr>
-{% for m in recus %}<tr class="{% if not m.lu %}unread{% endif %}"><td>{{ m.date }}</td><td>{{ m.de }}</td>
-<td>{{ m.sujet }}</td><td>{{ m.corps }}</td></tr>{% else %}<tr><td colspan="4">Aucun message.</td></tr>{% endfor %}</table>
+<table><tr><th>Date</th><th>De</th><th>Sujet</th><th>Message</th><th></th></tr>
+{% for m in recus %}<tr class="{% if not m.lu %}unread{% endif %}{% if m.lien %} msg-lien{% endif %}"{% if m.lien %} onclick="if(!event.target.closest('a'))location.href=this.dataset.lien" data-lien="{{ m.lien }}"{% endif %}><td>{{ m.date|replace('T', ' ') }}</td><td>{{ m.de }}</td>
+<td>{% if m.lien %}<a href="{{ m.lien }}"><b>{{ m.sujet }}</b></a>{% else %}{{ m.sujet }}{% endif %}</td><td>{{ m.corps }}</td>
+<td>{% if m.lien %}<a class="btn petit" href="{{ m.lien }}">Ouvrir ›</a>{% endif %}</td></tr>{% else %}<tr><td colspan="5">Aucun message.</td></tr>{% endfor %}</table>
 <h2>Messages envoyés</h2>
 <table><tr><th>Date</th><th>À</th><th>Sujet</th></tr>
 {% for m in envoyes %}<tr><td>{{ m.date }}</td><td>{{ m.a }}</td><td>{{ m.sujet }}</td></tr>{% endfor %}</table>{% endblock %}"""
