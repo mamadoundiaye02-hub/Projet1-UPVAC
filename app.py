@@ -54,6 +54,17 @@ ENTREPRISE_ADRESSE = "Route du Front de Terre, BP 2057 LNERV Hann"
 ENTREPRISE_TEL = "33 832 27 62"
 ENTREPRISE_EMAIL = ""     # ex. "contact@exemple.sn"
 DEVISE = "FCFA"
+# En-tête du bon de sortie et du bordereau de livraison, recopié du carnet papier
+BON_SIGLE = "I.S.R.A / PRODUCTION VACCINS"
+BON_LABO = "L.N.E.R.V"
+BON_TEL = "+221 832 27 62"
+BON_FAX = "+221 832 21 18"
+BON_BP = "B.P 2057 Dakar Hann"
+BON_VILLE = "Dakar"
+BL_PIED = "ISRA - PRODUCTION DE VACCINS, Route du Front de Terre, BP.2057 LNERV HANN - Tél: 33 832 27 62 - Fax: 33 832 21 18"
+BL_BANQUE = "payable CITIBANK compte SN 141 01001 00046 0002117/30 ISRA U.P Vaccins LNERV"   # à vérifier sur le carnet
+BL_LIGNES_MIN = 14         # lignes du tableau du bordereau de livraison
+BON_LIGNES_MIN = 8          # lignes du tableau (les lignes vides restent à remplir à la main)
 
 # Paramètres métier
 SEUILS_PEREMPTION = (30, 60, 90)  # alertes en jours
@@ -2545,14 +2556,19 @@ def livraison_detail(liv_id):
     if liv is None:
         flash("Bordereau introuvable.", "danger")
         return redirect(url_for("commandes"))
+    client = query("SELECT * FROM clients WHERE id=?", (liv["client_id"],), one=True)
     return render_template(
-        "livraison.html", liv=liv, client=query("SELECT * FROM clients WHERE id=?", (liv["client_id"],), one=True),
-        lignes=query("SELECT lv.quantite, l.numero_lot, l.date_peremption, va.nom AS vaccin, va.temp_min, va.temp_max"
-                     " FROM lignes_vente lv JOIN lots l ON l.id=lv.lot_id JOIN vaccins va ON va.id=l.vaccin_id"
-                     " WHERE lv.vente_id=? ORDER BY lv.id", (liv["vente_id"],)),
-        date_liv=datetime.fromisoformat(liv["date"]).strftime("%d/%m/%Y à %H:%M"),
-        imprime_le=datetime.now().strftime("%d/%m/%Y à %H:%M"),
-        societe={"nom": ENTREPRISE_NOM, "adresse": ENTREPRISE_ADRESSE, "tel": ENTREPRISE_TEL, "email": ENTREPRISE_EMAIL})
+        "livraison.html", numero=liv["numero"], client_nom=client["nom"], adresse=client["adresse"] or "",
+        lignes_bl=lignes_bl_papier(lignes_livrees(liv["vente_id"])),
+        date_bl=datetime.fromisoformat(liv["date"]).strftime("%d/%m/%Y"),
+        retours=[(f"Commande {liv['commande_numero']}", url_for("commande_detail", cmd_id=liv["commande_id"]))],
+        pied=f"Commande {liv['commande_numero']} · édité le {datetime.now():%d/%m/%Y à %H:%M} par {session['user']['username']}")
+
+
+def lignes_livrees(vente_id):
+    return query("SELECT lv.quantite, l.numero_lot, l.date_peremption, va.nom AS vaccin, va.doses_par_flacon"
+                 " FROM lignes_vente lv JOIN lots l ON l.id=lv.lot_id JOIN vaccins va ON va.id=l.vaccin_id"
+                 " WHERE lv.vente_id=? ORDER BY lv.id", (vente_id,))
 
 
 # ---------------------------------------------------------------- Rapports (PDF, Excel, archives mensuelles)
@@ -4206,6 +4222,27 @@ def filtre_date_fr(iso):
     return datetime.fromisoformat(iso).strftime("%d/%m/%Y")
 
 
+def lignes_bon_papier(lignes):
+    """Lignes du bon au format du carnet : REF = n° de lot, UNITE = doses par flacon, OBSERVATIONS = péremption."""
+    return [{"ref": l["numero_lot"], "designation": l["vaccin"],
+             "unite": f"{l['doses_par_flacon']} dose" + ("s" if l["doses_par_flacon"] > 1 else "") if l["doses_par_flacon"] else "",
+             "quantite": l["quantite"], "observations": "Pér. " + filtre_date_fr(l["date_peremption"])}
+            for l in lignes]
+
+
+def lignes_bl_papier(lignes):
+    """Lignes du bordereau de livraison : doses, vaccin, nombre de flacons (arrondi au flacon entamé), n° de lot."""
+    return [{"doses": l["quantite"], "designation": l["vaccin"],
+             "flacons": -(-l["quantite"] // l["doses_par_flacon"]) if l["doses_par_flacon"] else "",
+             "observations": "Lot " + l["numero_lot"]} for l in lignes]
+
+
+BON = {"sigle": BON_SIGLE, "labo": BON_LABO, "tel": BON_TEL, "fax": BON_FAX, "bp": BON_BP, "ville": BON_VILLE,
+       "lignes_min": BON_LIGNES_MIN, "bl_pied": BL_PIED, "bl_banque": BL_BANQUE,
+       "bl_lignes_min": BL_LIGNES_MIN}
+app.jinja_env.globals["bon"] = BON
+
+
 @app.route("/ventes/<int:vente_id>/bon")
 @roles(*DROITS["ventes_voir"])
 def vente_bon(vente_id):
@@ -4220,17 +4257,42 @@ def vente_bon(vente_id):
     if droit("ventes_valider"):   # le CSA valide la facture ; le bon de sortie ne le concerne pas
         return redirect(url_for("vente_facture", vente_id=vente_id))
     lignes = query("SELECT lv.quantite, lv.prix_unitaire, lv.quantite*lv.prix_unitaire AS montant,"
-                   " va.nom AS vaccin, va.temp_min, va.temp_max, l.numero_lot, l.date_peremption"
+                   " va.nom AS vaccin, va.temp_min, va.temp_max, va.doses_par_flacon, l.numero_lot, l.date_peremption"
                    " FROM lignes_vente lv JOIN lots l ON l.id=lv.lot_id"
                    " JOIN vaccins va ON va.id=l.vaccin_id WHERE lv.vente_id=? ORDER BY lv.id",
                    (vente_id,))
     return render_template(
-        "vente_bon.html", v=v, lignes=lignes, numero=f"BS-{vente_id:05d}",
-        date_vente=datetime.fromisoformat(v["date"]).strftime("%d/%m/%Y à %H:%M"),
+        "vente_bon.html", v=v, lignes=lignes, numero=f"{vente_id:07d}", lignes_bon=lignes_bon_papier(lignes),
+        ventes_lib=MODES_VENTE.get(v["mode"], ""),
+        date_vente=datetime.fromisoformat(v["date"]).strftime("%d/%m/%Y"),
         total=sum(l["montant"] for l in lignes), qte=sum(l["quantite"] for l in lignes),
         imprime_le=datetime.now().strftime("%d/%m/%Y à %H:%M"), devise=DEVISE,
         societe={"nom": ENTREPRISE_NOM, "adresse": ENTREPRISE_ADRESSE,
                  "tel": ENTREPRISE_TEL, "email": ENTREPRISE_EMAIL})
+
+
+@app.route("/ventes/<int:vente_id>/livraison")
+@roles(*DROITS["ventes_voir"])
+def vente_livraison(vente_id):
+    d = charger_vente(vente_id)
+    if d is None:
+        flash("Vente introuvable.", "danger")
+        return redirect(url_for("ventes"))
+    if not d["v"]["definitive"]:
+        return vente_non_validee(vente_id)
+    v = d["v"]
+    adresse = v["adresse"] or v["client_adresse"] or ""
+    if v["pays"] and v["pays"] not in adresse:
+        adresse = f"{adresse} — {v['pays']}" if adresse else v["pays"]
+    return render_template(
+        "livraison.html", numero=f"{vente_id:07d}", client_nom=v["client"], adresse=adresse,
+        lignes_bl=lignes_bl_papier(lignes_livrees(vente_id)),
+        date_bl=datetime.fromisoformat(v["date"]).strftime("%d/%m/%Y"),
+        retours=[("Détail de la vente", url_for("vente_detail", vente_id=vente_id)),
+                 ("Bon de sortie", url_for("vente_bon", vente_id=vente_id)),
+                 ("Facture", url_for("vente_facture", vente_id=vente_id))],
+        pied=f"Vente n° {vente_id:07d} · édité le {datetime.now():%d/%m/%Y à %H:%M} par "
+             f"{session['user'].get('code') or session['user']['username']}")
 
 
 # ---------------------------------------------------------------- Exports Excel
@@ -5646,6 +5708,42 @@ input.recherche{width:100%;max-width:400px;margin:4px 0 12px;padding-left:12px}
 .bon-infos{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin:18px 0}
 .bon-infos>div{border:1px solid #cfd8c8;border-radius:8px;padding:10px 14px;font-size:14px;line-height:1.5}
 .bon-infos h3{margin:0 0 4px;font-size:12px;text-transform:uppercase;letter-spacing:.6px;color:var(--vert-fonce)}
+/* Bon de sortie / bordereau de livraison : mise en page du carnet papier */
+.bp{font-family:Arial,Helvetica,sans-serif;color:#111;background:#fff;padding:16px 20px 10px}
+.bp-tete{display:flex;justify-content:space-between;align-items:flex-start;gap:18px}
+.bp-soc{display:flex;align-items:center;gap:12px}
+.bp-soc img{height:62px;width:auto}
+.bp-soc div{white-space:nowrap;display:flex;flex-direction:column;align-items:center;text-align:center;line-height:1.3}
+.bp-soc b{font-size:15px;letter-spacing:.2px}
+.bp-soc span{font-size:12.5px}
+.bp-droite{text-align:center}
+.bp-date{text-align:right;font-size:14px;margin-bottom:8px}
+.bp-titre{font-size:21px;font-weight:900;letter-spacing:.4px;white-space:nowrap}
+.bp-num{color:#b3261e;font-size:18px;font-weight:700;margin-left:12px}
+.bp-sous{font-size:17px;font-weight:700}
+.bp-ref{font-size:13px;margin-top:2px}
+.bp-ecrit{color:#1d3f8f;font-weight:600}
+.bp-dest{margin:14px 0 10px;font-size:14px;border-bottom:1px dotted #444;padding-bottom:2px}
+.bp-table{width:100%;border-collapse:collapse;border:2px solid #111;border-radius:0!important;box-shadow:none;background:#fff;overflow:visible;font-size:13px}
+.bp-table th,.bp-table td{border:1px solid #111;padding:4px 7px;height:26px;background:#fff;color:#111;white-space:normal}
+.bp-table th{text-align:center;font-weight:700;font-size:13px;letter-spacing:0}
+.bp-table td.c{text-align:center}
+.bp-sign{display:flex;justify-content:space-between;margin-top:8px;padding:0 6px;font-weight:700;font-size:14px;min-height:64px}
+.bp-pied{font-size:9.5px;color:#777;text-align:center}
+.bl{font-family:Arial,Helvetica,sans-serif;color:#111;background:#fff;padding:14px 20px 8px}
+.bl-tete{display:flex;justify-content:space-between;align-items:flex-start;gap:20px;margin-bottom:12px}
+.bl-marque{display:flex;flex-direction:column;align-items:center;text-align:center;line-height:1.25}
+.bl-marque img{height:70px;width:auto;margin-bottom:2px}
+.bl-marque b{font-size:16px;letter-spacing:.3px}
+.bl-marque span{font-size:14px}
+.bl-cadre{flex:0 1 56%;border:2px solid #111;border-radius:8px;padding:8px 12px;font-size:14px;line-height:1.7}
+.bl-ligne{display:flex;align-items:center;gap:10px;margin-top:4px}
+.bl-badge{background:#222;color:#fff;font-weight:700;padding:2px 10px;border-radius:3px;white-space:nowrap}
+.bl-num{color:#b3261e;font-weight:700;font-size:17px;white-space:nowrap}
+.bl-table th{font-size:12px;line-height:1.15}
+.bl-table td,.bl-table th{height:22px}
+.bl-sign{display:flex;justify-content:space-between;margin-top:6px;padding:0 6px;font-weight:700;font-style:italic;text-decoration:underline;font-size:14px;min-height:70px}
+.bl-pied{text-align:center;font-size:11px;font-weight:600;line-height:1.5;margin-top:4px}
 .bon-table{box-shadow:none;background:transparent;border:0;border-radius:0;border-collapse:collapse;overflow:visible}
 .bon-table td,.bon-table th{padding:8px 10px}
 .bon-table td{border-bottom:1px solid #ddd}
@@ -6471,7 +6569,7 @@ VENTES = """{% extends 'base.html' %}{% block content %}
 <td>{{ v.qte }}</td><td>{{ '%.0f'|format(v.total) }}</td>
 <td>{% if v.etat %}{% set cl = {'payée':'conforme','soldée':'conforme','à encaisser':'quarantaine','partielle':'quarantaine','à régler':'quarantaine','en retard':'périmé'}[v.etat] %}<span class="badge b-{{ cl }}">{{ v.etat }}</span>{% if v.solde %}<br><small>reste {{ '%.0f'|format(v.solde) }}{% if v.echeance %} · éch. {{ v.echeance|date_fr }}{% endif %}</small>{% endif %}{% endif %}</td>
 <td>{{ v.username }}</td>
-<td>{% if v.definitive %}<a href="{{ url_for('vente_facture', vente_id=v.id) }}">{{ ic('recu') }} Facture</a>{% if not droits.ventes_valider %} · <a href="{{ url_for('vente_bon', vente_id=v.id) }}">{{ ic('imprimante') }} Bon de sortie</a>{% endif %}{% elif v.rejet_motif %}<span class="badge b-périmé">rejetée</span> <a href="{{ url_for('vente_detail', vente_id=v.id) }}">Ouvrir</a>{% else %}<span class="badge b-quarantaine">à valider</span> <a href="{{ url_for('vente_detail', vente_id=v.id) }}">Ouvrir</a>{% endif %}</td></tr>
+<td>{% if v.definitive %}<a href="{{ url_for('vente_facture', vente_id=v.id) }}">{{ ic('recu') }} Facture</a>{% if not droits.ventes_valider %} · <a href="{{ url_for('vente_bon', vente_id=v.id) }}">{{ ic('imprimante') }} Bon de sortie</a> · <a href="{{ url_for('vente_livraison', vente_id=v.id) }}">{{ ic('colis') }} Bordereau de livraison</a>{% endif %}{% elif v.rejet_motif %}<span class="badge b-périmé">rejetée</span> <a href="{{ url_for('vente_detail', vente_id=v.id) }}">Ouvrir</a>{% else %}<span class="badge b-quarantaine">à valider</span> <a href="{{ url_for('vente_detail', vente_id=v.id) }}">Ouvrir</a>{% endif %}</td></tr>
 {% else %}<tr><td colspan="9">Aucune vente ne correspond à la recherche.</td></tr>{% endfor %}</table>{% endblock %}"""
 
 CAISSE = r"""{% extends 'base.html' %}{% block content %}
@@ -6593,7 +6691,7 @@ CAISSE = r"""{% extends 'base.html' %}{% block content %}
 
 VENTE_DETAIL = r"""{% extends 'base.html' %}{% block content %}
 <h1>Vente n°{{ numero }} · {{ MODES_VENTE[v.mode] }}</h1>
-<p><a href="{{ url_for('ventes') }}">{{ ic('gauche') }} Toutes les ventes</a>{% if v.definitive %} · <a href="{{ url_for('vente_facture', vente_id=v.id) }}">{{ ic('recu') }} Facture imprimable</a>{% if not droits.ventes_valider %} · <a href="{{ url_for('vente_bon', vente_id=v.id) }}">{{ ic('imprimante') }} Bon de sortie (avec lots)</a>{% endif %}{% endif %}</p>
+<p><a href="{{ url_for('ventes') }}">{{ ic('gauche') }} Toutes les ventes</a>{% if v.definitive %} · <a href="{{ url_for('vente_facture', vente_id=v.id) }}">{{ ic('recu') }} Facture imprimable</a>{% if not droits.ventes_valider %} · <a href="{{ url_for('vente_bon', vente_id=v.id) }}">{{ ic('imprimante') }} Bon de sortie (avec lots)</a> · <a href="{{ url_for('vente_livraison', vente_id=v.id) }}">{{ ic('colis') }} Bordereau de livraison</a>{% endif %}{% endif %}</p>
 {% if not v.definitive and v.rejet_motif %}<div class="panneau a-valider"><h2>{{ ic('alerte') }} Vente rejetée par le CSA</h2>
 <p>Motif : <b>{{ v.rejet_motif }}</b>{% if v.rejete_le %} <small>(le {{ v.rejete_le|replace('T', ' ')|truncate(16, True, '') }})</small>{% endif %}</p>
 {% if peut_modifier %}<p>Corrigez la vente : elle sera de nouveau transmise au CSA pour validation.</p>
@@ -6949,36 +7047,13 @@ Le code (GS01, RV01…) remplace le nom sur les documents imprimés.</small></p>
 VENTE_BON = """{% extends 'base.html' %}{% block content %}
 <div class="no-print actions-bon">
 <button onclick="window.print()">{{ ic('imprimante') }} Imprimer le bon</button>
-<a href="{{ url_for('vente_facture', vente_id=v.id) }}">{{ ic('recu') }} Facture</a> · <a href="{{ url_for('ventes') }}">Toutes les ventes</a>{% if droits.ventes_saisir %} · <a href="{{ url_for('caisse') }}">{{ ic('panier') }} Nouvelle vente</a>{% endif %}
+<a href="{{ url_for('vente_facture', vente_id=v.id) }}">{{ ic('recu') }} Facture</a> · <a href="{{ url_for('vente_livraison', vente_id=v.id) }}">{{ ic('colis') }} Bordereau de livraison</a> · <a href="{{ url_for('ventes') }}">Toutes les ventes</a>{% if droits.ventes_saisir %} · <a href="{{ url_for('caisse') }}">{{ ic('panier') }} Nouvelle vente</a>{% endif %}
 <small>Astuce : dans la fenêtre d'impression, choisissez « Enregistrer au format PDF » pour l'envoyer au client.</small>
 </div>
 {% from 'deux_exemplaires.html' import deux_exemplaires %}
-{% set exemplaire %}<div class="bon">
-<img class="filigrane" src="{{ url_for('static', filename='fond.png') }}" alt="">
-<div class="bon-entete">
-<img class="bon-logo" src="{{ url_for('static', filename='logo.png') }}" alt="Logo">
-<div class="bon-soc"><b>{{ societe.nom }}</b>
-{% if societe.adresse %}<br>{{ societe.adresse }}{% endif %}
-{% if societe.tel %}<br>Tél : {{ societe.tel }}{% endif %}
-{% if societe.email %}<br>{{ societe.email }}{% endif %}</div>
-<div class="bon-titre"><h1>BON DE SORTIE</h1><div class="num">N° {{ numero }}</div><div>Date : {{ date_vente }}</div></div>
-</div>
-<div class="bon-infos">
-<div><h3>Client</h3><b>{{ v.client }}</b>{% if v.client_type %}<br>{{ v.client_type }}{% endif %}
-{% if v.pays %}<br>Pays de destination : {{ v.pays }}{% endif %}{% if v.client_tel %}<br>Tél : {{ v.client_tel }}{% endif %}</div>
-<div><h3>Vendeur</h3><b>{{ v.username }}</b><br>Vente enregistrée le {{ date_vente }}</div>
-</div>
-<table class="bon-table">
-<tr><th>Désignation</th><th>N° de lot</th><th>Péremption</th><th class="num">Quantité</th>
-<th class="num">Prix unitaire ({{ devise }})</th><th class="num">Montant ({{ devise }})</th></tr>
-{% for l in lignes %}<tr><td>{{ l.vaccin }}<br><small>Conservation : {{ l.temp_min|nombre }} à {{ l.temp_max|nombre }} °C</small></td>
-<td>{{ l.numero_lot }}</td><td>{{ l.date_peremption|date_fr }}</td><td class="num">{{ l.quantite }}</td>
-<td class="num">{{ l.prix_unitaire|nombre }}</td><td class="num">{{ l.montant|nombre }}</td></tr>{% endfor %}
-<tfoot><tr><td colspan="3">TOTAL</td><td class="num">{{ qte }}</td><td></td><td class="num">{{ total|nombre }} {{ devise }}</td></tr></tfoot>
-</table>
-<div class="bon-sign"><div>Le vendeur<br><small>(nom et signature)</small></div><div>Le client<br><small>(nom, date et signature)</small></div></div>
-<div class="bon-pied">{{ societe.nom }} · Bon n° {{ numero }} · Édité le {{ imprime_le }} par {{ session.user.code or session.user.username }}</div>
-</div>{% endset %}
+{% from 'bon_papier.html' import bon_papier %}
+{% set exemplaire %}{{ bon_papier('BON DE SORTIE', numero, date_vente, v.client ~ ((' — ' ~ v.pays) if v.pays else ''), lignes_bon,
+  'Le Vendeur', 'Le Gardien', pied='Vente n° ' ~ numero ~ ' · ' ~ ventes_lib ~ ' · édité le ' ~ imprime_le ~ ' par ' ~ (session.user.code or session.user.username)) }}{% endset %}
 {{ deux_exemplaires(exemplaire) }}
 {% if request.args.get('imprimer') %}<script>window.addEventListener('load',function(){setTimeout(function(){window.print();},300);});</script>{% endif %}
 {% endblock %}"""
@@ -7345,35 +7420,52 @@ FACTURE = """{% extends 'base.html' %}{% block content %}
 </div>
 {% endblock %}"""
 
-LIVRAISON = """{% extends 'base.html' %}{% block content %}
-<div class="no-print actions-bon"><button onclick="window.print()">{{ ic('imprimante') }} Imprimer</button>
-<a href="{{ url_for('commande_detail', cmd_id=liv.commande_id) }}">{{ ic('gauche') }} Commande {{ liv.commande_numero }}</a></div>
+BL = """{% extends 'base.html' %}{% block content %}
+<div class="no-print actions-bon"><button onclick="window.print()">{{ ic('imprimante') }} Imprimer le bordereau</button>
+{% for lib, url in retours %}<a href="{{ url }}">{% if loop.first %}{{ ic('gauche') }} {% endif %}{{ lib }}</a>{% if not loop.last %} · {% endif %}{% endfor %}</div>
 {% from 'deux_exemplaires.html' import deux_exemplaires %}
-{% set exemplaire %}<div class="bon">
-<img class="filigrane" src="{{ url_for('static', filename='fond.png') }}" alt="">
-<div class="bon-entete">
-<img class="bon-logo" src="{{ url_for('static', filename='logo.png') }}" alt="Logo">
-<div class="bon-soc"><b>{{ societe.nom }}</b>
-{% if societe.adresse %}<br>{{ societe.adresse }}{% endif %}{% if societe.tel %}<br>Tél : {{ societe.tel }}{% endif %}{% if societe.email %}<br>{{ societe.email }}{% endif %}</div>
-<div class="bon-titre"><h1>BORDEREAU DE LIVRAISON</h1><div class="num">N° {{ liv.numero }}</div><div>Date : {{ date_liv }}</div><div>Commande : {{ liv.commande_numero }}</div></div>
-</div>
-<div class="bon-infos">
-<div><h3>Livré à</h3><b>{{ client.nom }}</b>{% if client.nature %} <small>({{ client.nature }})</small>{% endif %}
-{% if client.telephone %}<br>Tél : {{ client.telephone }}{% endif %}{% if client.adresse %}<br>{{ client.adresse }}{% endif %}</div>
-<div><h3>Livraison</h3>Préparée par <b>{{ liv.username or '—' }}</b><br>Chaîne du froid à respecter pendant le transport</div>
-</div>
-<table class="bon-table">
-<tr><th>Désignation</th><th>N° de lot</th><th>Péremption</th><th class="num">Quantité livrée</th></tr>
-{% for l in lignes %}<tr><td>{{ l.vaccin }}<br><small>Conservation : {{ l.temp_min|nombre }} à {{ l.temp_max|nombre }} °C</small></td>
-<td>{{ l.numero_lot }}</td><td>{{ l.date_peremption|date_fr }}</td><td class="num">{{ l.quantite }}</td></tr>{% endfor %}
-<tfoot><tr><td colspan="3">TOTAL</td><td class="num">{{ lignes|sum(attribute='quantite') }}</td></tr></tfoot>
-</table>
-<div class="bon-sign"><div>Le responsable stock<br><small>(nom et signature)</small></div><div>Le client<br><small>(réception : nom, date et signature)</small></div></div>
-<div class="bon-pied">{{ societe.nom }} · Bordereau {{ liv.numero }} · Édité le {{ imprime_le }} par {{ session.user.username }}</div>
-</div>{% endset %}
+{% from 'bl_papier.html' import bl_papier %}
+{% set exemplaire %}{{ bl_papier(numero, date_bl, client_nom, adresse, lignes_bl, pied=pied) }}{% endset %}
 {{ deux_exemplaires(exemplaire) }}
 {% if request.args.get('imprimer') %}<script>window.addEventListener('load',function(){setTimeout(function(){window.print();},300);});</script>{% endif %}
 {% endblock %}"""
+
+BON_PAPIER = """{% macro bon_papier(titre, numero, date, destinataire, lignes, signe_gauche, signe_droite, sous_titre='STOCK VACCINS', reference='', pied='') %}
+<div class="bp">
+<div class="bp-tete">
+<div class="bp-soc"><img src="{{ url_for('static', filename='logo.png') }}" alt="ISRA">
+<div><b>{{ bon.sigle }}</b><b>{{ bon.labo }}</b><span>Tél : {{ bon.tel }} - Fax : {{ bon.fax }}</span><span>{{ bon.bp }}</span></div></div>
+<div class="bp-droite"><div class="bp-date">{{ bon.ville }}, le <span class="bp-ecrit">{{ date }}</span></div>
+<div class="bp-titre">{{ titre }} <span class="bp-num">N° {{ numero }}</span></div>
+<div class="bp-sous">{{ sous_titre }}</div>{% if reference %}<div class="bp-ref">{{ reference }}</div>{% endif %}</div>
+</div>
+<div class="bp-dest">M. <span class="bp-ecrit">{{ destinataire }}</span></div>
+<table class="bp-table"><thead><tr><th style="width:17%">REF</th><th>DESIGNATION</th><th style="width:13%">UNITE</th><th style="width:13%">QUANTITE</th><th style="width:22%">OBSERVATIONS</th></tr></thead>
+<tbody>{% for l in lignes %}<tr><td>{{ l.ref }}</td><td>{{ l.designation }}</td><td class="c">{{ l.unite }}</td><td class="c">{{ l.quantite|nombre }}</td><td>{{ l.observations }}</td></tr>{% endfor %}
+{% for _ in range([0, bon.lignes_min - lignes|length]|max) %}<tr><td></td><td></td><td></td><td></td><td></td></tr>{% endfor %}</tbody></table>
+<div class="bp-sign"><span>{{ signe_gauche }}</span><span>{{ signe_droite }}</span></div>
+{% if pied %}<div class="bp-pied">{{ pied }}</div>{% endif %}
+</div>
+{% endmacro %}"""
+
+BL_PAPIER = """{% macro bl_papier(numero, date, client, adresse, lignes, pied='') %}
+<div class="bl">
+<div class="bl-tete">
+<div class="bl-marque"><img src="{{ url_for('static', filename='logo.png') }}" alt="ISRA"><b>ISRA - PRODUCTIONS</b><span>Service Commercial</span></div>
+<div class="bl-cadre">
+<div>Date : <span class="bp-ecrit">{{ date }}</span></div>
+<div>Client : <span class="bp-ecrit">{{ client }}</span></div>
+<div>Adresse : <span class="bp-ecrit">{{ adresse }}</span></div>
+<div class="bl-ligne"><span class="bl-badge">Bordereau de Livraison</span><span class="bl-num">N° {{ numero }}</span></div>
+</div></div>
+<table class="bp-table bl-table"><thead><tr><th style="width:15%">Quantité<br>en Doses</th><th>DESIGNATION</th><th style="width:14%">Nombre de<br>Flacons</th><th style="width:26%">OBSERVATIONS</th></tr></thead>
+<tbody>{% for l in lignes %}<tr><td class="c">{{ l.doses|nombre }}</td><td>{{ l.designation }}</td><td class="c">{{ l.flacons }}</td><td>{{ l.observations }}</td></tr>{% endfor %}
+{% for _ in range([0, bon.bl_lignes_min - lignes|length]|max) %}<tr><td></td><td></td><td></td><td></td></tr>{% endfor %}</tbody></table>
+<div class="bl-sign"><span>Le Vendeur</span><span>Le Client</span></div>
+<div class="bl-pied">{{ bon.bl_pied }}<br>{{ bon.bl_banque }}</div>
+{% if pied %}<div class="bp-pied">{{ pied }}</div>{% endif %}
+</div>
+{% endmacro %}"""
 
 DEUX_EXEMPLAIRES = """{% macro deux_exemplaires(doc) %}
 <style id="page-deux">@page{size:A4 portrait;margin:8mm}</style>
@@ -7520,7 +7612,7 @@ app.jinja_loader = DictLoader({
     "donnees_essai.html": DONNEES_ESSAI, "ventes_inventaire.html": VENTES_INVENTAIRE, "encaissement_factures.html": ENCAISSEMENT_FACTURES,
     "bordereaux.html": BORDEREAUX, "bordereau_nouveau.html": BORDEREAU_NOUVEAU, "bordereau.html": BORDEREAU,
     "ventes.html": VENTES, "caisse.html": CAISSE, "vente_detail.html": VENTE_DETAIL, "facture_vente.html": FACTURE_VENTE, "messages.html": MESSAGES,
-    "mot_de_passe.html": MOTDEPASSE, "inventaire_stock.html": INVENTAIRE_STOCK, "reservations.html": RESERVATIONS, "inventaires.html": INVENTAIRES, "inventaire.html": INVENTAIRE, "audit.html": AUDIT, "utilisateurs.html": UTILISATEURS, "vente_bon.html": VENTE_BON, "referentiels.html": REF_HUB, "email_parametres.html": EMAIL_PARAMETRES, "mon_compte.html": MON_COMPTE, "rapports.html": RAPPORTS, "pieces.html": PIECES, "deux_exemplaires.html": DEUX_EXEMPLAIRES, "commandes.html": COMMANDES, "factures.html": FACTURES, "facture.html": FACTURE, "livraison.html": LIVRAISON,
+    "mot_de_passe.html": MOTDEPASSE, "inventaire_stock.html": INVENTAIRE_STOCK, "reservations.html": RESERVATIONS, "inventaires.html": INVENTAIRES, "inventaire.html": INVENTAIRE, "audit.html": AUDIT, "utilisateurs.html": UTILISATEURS, "vente_bon.html": VENTE_BON, "referentiels.html": REF_HUB, "email_parametres.html": EMAIL_PARAMETRES, "mon_compte.html": MON_COMPTE, "rapports.html": RAPPORTS, "pieces.html": PIECES, "deux_exemplaires.html": DEUX_EXEMPLAIRES, "bon_papier.html": BON_PAPIER, "bl_papier.html": BL_PAPIER, "bl.html": BL, "commandes.html": COMMANDES, "factures.html": FACTURES, "facture.html": FACTURE, "livraison.html": BL,
     "commande_form.html": COMMANDE_FORM, "commande.html": COMMANDE, "client_fiche.html": CLIENT_FICHE, "vaccin.html": VACCIN, "articles.html": ARTICLES, "article.html": ARTICLE,
     "ref_liste.html": REF_LISTE, "ref_edit.html": REF_EDIT,
 })
