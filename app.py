@@ -585,7 +585,7 @@ DROITS = {
     "commandes_valider": ("csa",),                  # étape 4 : validation de la vente par le CSA
     "commandes_livrer": ("responsable_stock",),     # étape 5 : livraison et déstockage
     "commandes_archiver": ("responsable_vente", "responsable_stock"),  # étape 6 : archivage
-    "factures_voir": ("admin", "responsable_vente", "responsable_stock", "csa", "directeur"),
+    "factures_voir": ("admin", "responsable_vente", "responsable_stock", "csa", "directeur", "caisse"),
     "rapports_voir": ("admin", "responsable_stock", "responsable_vente", "csa", "directeur"),  # consulter, générer
     "pj_fournisseur_voir": ("admin", "responsable_stock", "csa", "directeur"),  # documents fournisseurs (lots, articles)
     "pj_fournisseur_gerer": ("responsable_stock",),
@@ -5182,7 +5182,8 @@ def bordereau_annuler(bid):
 
 NIVEAUX_PURGE = (("ventes", "Ventes et commandes (ventes, paiements, bordereaux, commandes, factures, livraisons). "
                   "Le stock des lots est rétabli."),
-                 ("stock", "Tout ce qui précède + lots, entrées/sorties et inventaires (le catalogue des vaccins est conservé)."),
+                 ("stock", "Tout ce qui précède + lots, réservations, entrées/sorties des vaccins et des intrants, inventaires "
+                  "(le catalogue des vaccins et la liste des intrants sont conservés)."),
                  ("tout", "Tout ce qui précède + clients."))
 
 
@@ -5207,7 +5208,7 @@ def donnees_essai():
             con = db()
             fichiers = []
             try:
-                objets = ["commande"] + (["lot"] if niveau in ("stock", "tout") else [])
+                objets = ["commande"] + (["lot", "article_mvt"] if niveau in ("stock", "tout") else [])
                 for o in objets:
                     fichiers += [r["fichier"] for r in con.execute(
                         "SELECT fichier FROM pieces_jointes WHERE objet=?", (o,))]
@@ -5219,7 +5220,9 @@ def donnees_essai():
                 for table in ("lignes_vente", "ventes", "lignes_commande", "commandes"):
                     con.execute(f"DELETE FROM {table}")
                 if niveau in ("stock", "tout"):
-                    for table in ("lignes_inventaire", "inventaires", "mouvements", "lots"):
+                    # les réservations pointent vers les lots (et les clients) : elles partent d'abord
+                    for table in ("reservations", "lignes_inventaire", "inventaires", "mouvements", "lots",
+                                  "mouvements_articles"):
                         con.execute(f"DELETE FROM {table}")
                 if niveau == "tout":
                     con.execute("DELETE FROM clients")
@@ -6238,7 +6241,8 @@ VACCINS = """{% extends 'base.html' %}{% block content %}
 <th>Prix unitaire</th><th>Conservation</th><th>Seuil</th><th>Stock</th><th>Vendable</th><th>Actions</th></tr>
 {% for v in vaccins %}<tr><td><a href="{{ url_for('vaccin_detail', vid=v.id) }}">{{ v.nom }}</a>{% if not v.actif %} <span class="badge b-quarantaine">Archivé</span>{% endif %}</td><td>{{ v.type }}</td><td>{{ v.espece or '' }}</td><td>{{ v.fabricant or '' }}</td>
 <td>{{ v.doses_par_flacon }}</td><td>{{ v.prix_unitaire|nombre if v.prix_unitaire else '—' }}</td><td>{{ v.temp_min }} à {{ v.temp_max }} °C</td><td>{{ v.seuil_min }}</td><td>{{ v.stock_total }}</td><td>{{ v.vendable }}</td>
-<td>{% if droits.vaccins_gerer %}{% if not v.actif %}
+<td>{% if droits.vaccins_gerer %}<a class="btn petit" href="{{ url_for('vaccin_detail', vid=v.id) }}#modifier">{{ ic('crayon') }} Modifier</a>
+{% if not v.actif %}
 <form method="post" action="{{ url_for('vaccin_archiver', vid=v.id) }}" class="en-ligne"><button class="petit">Restaurer</button></form>
 {% elif v.stock_total == 0 %}
 <form method="post" action="{{ url_for('vaccin_archiver', vid=v.id) }}" class="en-ligne"
@@ -6655,6 +6659,7 @@ FACTURE_VENTE = r"""{% extends 'base.html' %}{% block content %}
 <div class="fact-pied">{{ societe.nom|upper }} — PRODUCTION DE VACCINS, {{ societe.adresse }} · Tél : {{ societe.tel }}<br>Facture éditée le {{ imprime_le }} par {{ session.user.code or session.user.username }}</div>
 </div>{% endset %}
 {{ deux_exemplaires(exemplaire) }}
+{% if request.args.get('imprimer') %}<script>window.addEventListener('load',function(){setTimeout(function(){window.print();},300);});</script>{% endif %}
 {% endblock %}"""
 
 VENTES_INVENTAIRE = """{% extends 'base.html' %}{% block content %}
@@ -6691,7 +6696,7 @@ ENCAISSEMENT_FACTURES = """{% extends 'base.html' %}{% block content %}
 <table><tr><th>N° facture</th><th>Date</th><th>Client</th><th>Vendeuse</th><th>Mode</th><th class="num">Total</th><th class="num">Encaissé</th><th class="num">À verser</th><th>Facture</th></tr>
 {% for v in ventes %}<tr><td>{{ '%07d'|format(v.id) }}</td><td>{{ v.date|date_fr }}</td><td>{{ v.client }}</td><td>{{ v.username }}</td>
 <td>{{ MODES_VENTE[v.mode] }}<br><small>{{ v.etat }}</small></td><td class="num">{{ v.total|nombre }}</td><td class="num">{{ v.paye|nombre }}</td><td class="num">{{ v.a_verser|nombre }}</td>
-<td><a href="{{ url_for('vente_facture', vente_id=v.id) }}">{{ ic('recu') }} Voir</a></td></tr>
+<td><a href="{{ url_for('vente_facture', vente_id=v.id) }}">{{ ic('recu') }} Voir</a> · <a href="{{ url_for('vente_facture', vente_id=v.id, imprimer=1) }}">{{ ic('imprimante') }} Imprimer</a></td></tr>
 {% else %}<tr><td colspan="9">Aucune facture sur cette période.</td></tr>{% endfor %}</table>
 {% endblock %}"""
 
@@ -6795,6 +6800,7 @@ BORDEREAU = """{% extends 'base.html' %}{% block content %}
 <div class="bdv-signature droite">LE CAISSIER</div></div>
 </div></div>{% endset %}
 {{ deux_exemplaires(exemplaire) }}
+{% if request.args.get('imprimer') %}<script>window.addEventListener('load',function(){setTimeout(function(){window.print();},300);});</script>{% endif %}
 {% endblock %}"""
 
 DONNEES_ESSAI = """{% extends 'base.html' %}{% block content %}
@@ -6946,7 +6952,8 @@ VENTE_BON = """{% extends 'base.html' %}{% block content %}
 <a href="{{ url_for('vente_facture', vente_id=v.id) }}">{{ ic('recu') }} Facture</a> · <a href="{{ url_for('ventes') }}">Toutes les ventes</a>{% if droits.ventes_saisir %} · <a href="{{ url_for('caisse') }}">{{ ic('panier') }} Nouvelle vente</a>{% endif %}
 <small>Astuce : dans la fenêtre d'impression, choisissez « Enregistrer au format PDF » pour l'envoyer au client.</small>
 </div>
-<div class="bon">
+{% from 'deux_exemplaires.html' import deux_exemplaires %}
+{% set exemplaire %}<div class="bon">
 <img class="filigrane" src="{{ url_for('static', filename='fond.png') }}" alt="">
 <div class="bon-entete">
 <img class="bon-logo" src="{{ url_for('static', filename='logo.png') }}" alt="Logo">
@@ -6971,7 +6978,9 @@ VENTE_BON = """{% extends 'base.html' %}{% block content %}
 </table>
 <div class="bon-sign"><div>Le vendeur<br><small>(nom et signature)</small></div><div>Le client<br><small>(nom, date et signature)</small></div></div>
 <div class="bon-pied">{{ societe.nom }} · Bon n° {{ numero }} · Édité le {{ imprime_le }} par {{ session.user.code or session.user.username }}</div>
-</div>
+</div>{% endset %}
+{{ deux_exemplaires(exemplaire) }}
+{% if request.args.get('imprimer') %}<script>window.addEventListener('load',function(){setTimeout(function(){window.print();},300);});</script>{% endif %}
 {% endblock %}"""
 
 REF_HUB = """{% extends 'base.html' %}{% block content %}
@@ -7100,7 +7109,7 @@ VACCIN = """{% extends 'base.html' %}{% block content %}
 <div class="carte c-bleu"><span class="ico">{{ ic('poubelle') }}</span><div><b>{{ detruites }}</b><small>Doses détruites</small></div></div>
 <div class="carte c-bleu"><span class="ico">{{ ic('baisse') }}</span><div><b>{{ v.seuil_min }}</b><small>Seuil minimal</small></div></div>
 </div>
-<h2>Fiche du vaccin</h2>
+<h2 id="modifier">{{ 'Modifier le vaccin' if droits.vaccins_gerer else 'Fiche du vaccin' }}</h2>
 {% if droits.vaccins_gerer %}<form class="card" method="post">
 <label>Nom<input name="nom" required maxlength="120" value="{{ v.nom }}"></label>
 <label>Type<select name="type">{% for t in types %}<option {% if t == v.type %}selected{% endif %}>{{ t }}</option>{% endfor %}</select></label>
@@ -7302,7 +7311,7 @@ FACTURES = """{% extends 'base.html' %}{% block content %}
 &nbsp;<a class="btn-export" href="{{ url_for('export_factures', **fq) }}">{{ ic('telecharger') }} Exporter en Excel</a></p>
 <table><tr><th>N°</th><th>Date</th><th>Commande</th><th>Client</th><th>Total</th><th>Statut</th><th>Validation CSA</th></tr>
 {% for f in factures %}<tr><td><a href="{{ url_for('facture_detail', fid=f.id) }}">{{ f.numero }}</a></td><td>{{ f.date|replace('T', ' ') }}</td>
-<td><a href="{{ url_for('commande_detail', cmd_id=f.commande_id) }}">{{ f.commande_numero }}</a></td><td>{{ f.client_nom }}</td>
+<td>{% if droits.commandes_voir %}<a href="{{ url_for('commande_detail', cmd_id=f.commande_id) }}">{{ f.commande_numero }}</a>{% else %}{{ f.commande_numero }}{% endif %}</td><td>{{ f.client_nom }}</td>
 <td>{{ f.total|nombre }} {{ devise }}</td><td><span class="badge b-{{ f.statut }}">{{ f.statut }}</span></td>
 <td>{% if f.validee_le %}{{ f.validee_le|dt_fr }}{% else %}<small>en attente</small>{% endif %}</td></tr>
 {% else %}<tr><td colspan="7">Aucune facture ne correspond.</td></tr>{% endfor %}
@@ -7310,7 +7319,7 @@ FACTURES = """{% extends 'base.html' %}{% block content %}
 
 FACTURE = """{% extends 'base.html' %}{% block content %}
 <div class="no-print actions-bon"><button onclick="window.print()">{{ ic('imprimante') }} Imprimer</button>
-<a href="{{ url_for('commande_detail', cmd_id=f.commande_id) }}">{{ ic('gauche') }} Commande {{ f.commande_numero }}</a>
+{% if droits.commandes_voir %}<a href="{{ url_for('commande_detail', cmd_id=f.commande_id) }}">{{ ic('gauche') }} Commande {{ f.commande_numero }}</a>{% endif %}
 <a href="{{ url_for('factures') }}">Toutes les factures</a></div>
 <div class="bon">
 <img class="filigrane" src="{{ url_for('static', filename='fond.png') }}" alt="">
@@ -7339,7 +7348,8 @@ FACTURE = """{% extends 'base.html' %}{% block content %}
 LIVRAISON = """{% extends 'base.html' %}{% block content %}
 <div class="no-print actions-bon"><button onclick="window.print()">{{ ic('imprimante') }} Imprimer</button>
 <a href="{{ url_for('commande_detail', cmd_id=liv.commande_id) }}">{{ ic('gauche') }} Commande {{ liv.commande_numero }}</a></div>
-<div class="bon">
+{% from 'deux_exemplaires.html' import deux_exemplaires %}
+{% set exemplaire %}<div class="bon">
 <img class="filigrane" src="{{ url_for('static', filename='fond.png') }}" alt="">
 <div class="bon-entete">
 <img class="bon-logo" src="{{ url_for('static', filename='logo.png') }}" alt="Logo">
@@ -7360,7 +7370,9 @@ LIVRAISON = """{% extends 'base.html' %}{% block content %}
 </table>
 <div class="bon-sign"><div>Le responsable stock<br><small>(nom et signature)</small></div><div>Le client<br><small>(réception : nom, date et signature)</small></div></div>
 <div class="bon-pied">{{ societe.nom }} · Bordereau {{ liv.numero }} · Édité le {{ imprime_le }} par {{ session.user.username }}</div>
-</div>
+</div>{% endset %}
+{{ deux_exemplaires(exemplaire) }}
+{% if request.args.get('imprimer') %}<script>window.addEventListener('load',function(){setTimeout(function(){window.print();},300);});</script>{% endif %}
 {% endblock %}"""
 
 DEUX_EXEMPLAIRES = """{% macro deux_exemplaires(doc) %}
